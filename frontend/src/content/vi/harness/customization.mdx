@@ -1,0 +1,211 @@
+---
+title: Tùy biến
+description: Kiến trúc có thể cắm ghép của DeerFlow cho phép thay thế hoặc mở rộng hầu hết các phần của hệ thống mà không cần fork phần lõi. Trang này liệt kê các điểm mở rộng và hướng dẫn cách sử dụng từng điểm.
+---
+
+import { Callout } from "nextra/components";
+
+# Tùy biến
+
+<Callout type="info" emoji="🔧">
+  DeerFlow được thiết kế để thích ứng linh hoạt. Bạn có thể mở rộng hành vi
+  agent bằng cách viết các middleware tùy chỉnh, thêm công cụ mới, xây dựng các
+  gói kỹ năng và thay thế bất kỳ thành phần tích hợp sẵn nào thông qua trường{" "}
+  <code>use:</code> trong config.yaml.
+</Callout>
+
+Kiến trúc có thể cắm ghép (pluggable) của DeerFlow cho phép thay thế hoặc mở rộng hầu hết các phần của hệ thống mà không cần fork phần lõi. Trang này liệt kê các điểm mở rộng và hướng dẫn cách sử dụng từng điểm.
+
+## Middleware tùy chỉnh
+
+Middleware là điểm mở rộng chính để bổ sung hành vi cho Lead Agent. Chúng bao bọc mọi lượt gọi LLM và có thể đọc cũng như chỉnh sửa trạng thái của agent trước hoặc sau khi gọi model.
+
+Để thêm một middleware tùy chỉnh:
+
+1. Triển khai giao diện `AgentMiddleware` từ `langchain.agents.middleware`.
+2. Đăng ký đường dẫn import của nó trong `extensions.middlewares`, hoặc truyền một instance thông qua API SDK nhúng.
+
+```python
+from langchain.agents import AgentState
+from langchain.agents.middleware import AgentMiddleware
+from langgraph.runtime import Runtime
+
+class AuditMiddleware(AgentMiddleware[AgentState]):
+    def before_model(self, state: AgentState, runtime: Runtime) -> dict | None:
+        print(f"[audit] model input has {len(state.get('messages', []))} messages")
+        return None
+
+    def after_model(self, state: AgentState, runtime: Runtime) -> dict | None:
+        messages = state.get("messages", [])
+        last_message = messages[-1] if messages else None
+        print(f"[audit] last message type: {type(last_message).__name__ if last_message else 'none'}")
+        return None
+```
+
+Các hook vòng đời có thể trả về một dictionary chứa các cập nhật trạng thái, và LangChain sẽ gộp chúng vào trạng thái agent; hãy trả về `None` nếu chỉ quan sát.
+
+Đối với triển khai do người vận hành quản lý, lớp này phải có thể import được từ tiến trình Gateway. Một mục dạng chuỗi sẽ sử dụng hàm khởi tạo không đối số; dạng `{class, kwargs}` sẽ truyền các đối số khởi tạo. Giá trị của `kwargs` phải là các kiểu dữ liệu JSON (object, array, string, number, boolean hoặc null); ngày và mốc thời gian YAML được ép kiểu thành chuỗi ISO để khớp với JSON:
+
+```yaml
+extensions:
+  middlewares:
+    - my_company.deerflow_middlewares:AuditMiddleware
+    - class: my_company.deerflow_middlewares:AuditMiddleware
+      apply_to: lead
+      kwargs:
+        max_tool_calls: 5
+```
+
+Tùy chọn `apply_to` trên các mục dạng đối tượng chấp nhận `both` (mặc định), `lead` hoặc `subagent`. Các mục dạng chuỗi và đối tượng không có trường này sẽ giữ nguyên cả hai chuỗi. Giá trị không hợp lệ sẽ làm quá trình xác thực cấu hình thất bại. Host sẽ chọn chuỗi trước khi import hoặc khởi tạo middleware, nên một mục bị loại trừ sẽ không gây ra tác dụng phụ khi import/khởi tạo trong chuỗi đó. Các mục được chọn vẫn giữ nguyên thứ tự tương đối của chúng. Tùy chọn này chỉ áp dụng cho đường dẫn cấu hình khe cố định (fixed-slot); các tiện ích mở rộng đóng gói vẫn giữ nguyên API phạm vi và vị trí hiện có của chúng.
+
+Middleware được cấu hình sẽ được nạp sau các middleware tích hợp sẵn và các bộ bảo vệ vòng lặp/token tùy chọn. Trên pipeline của lead agent, nó chạy trước phần đuôi gồm terminal-response, model-length, safety và clarification; các subagent không có giai đoạn terminal-response hay clarification, vì vậy middleware được cấu hình sẽ đứng trước bộ bảo vệ model-length, bộ bảo vệ safety tùy chọn, `DurableContextMiddleware`, `SummarizationMiddleware` tùy chọn, rồi đến `SubagentDateContextMiddleware` và `SystemMessageCoalescingMiddleware`. Hãy xem các đường dẫn lớp này như cấu hình tin cậy vì việc nạp chúng sẽ thực thi mã Python. Thay vào đó, các caller nhúng có thể dùng `DeerFlowClient(middlewares=[AuditMiddleware()])`, cách này xây dựng đầy đủ chuỗi lead-agent và đặt middleware trước phần đuôi terminal-response, model-length, safety và clarification. Ngược lại, `create_deerflow_agent(extra_middleware=[AuditMiddleware()])` xây dựng một chuỗi lead-agent dựa trên tính năng nhỏ hơn; các phần tử bổ sung không gắn neo (unanchored) được đặt ngay trước `ClarificationMiddleware` (các phần tử có gắn neo tuân theo vị trí `@Next`/`@Prev` của chúng). Cả hai API đều không chuyển tiếp middleware xuống subagent.
+
+Chọn đường dẫn đăng ký theo quyền sở hữu và vị trí đặt. Danh sách khe cố định (không bị loại bỏ) `extensions.middlewares` được chấp nhận trong cả `config.yaml` và `extensions_config.json` (`config.yaml` được ưu tiên hơn) và áp dụng cho cả hai pipeline lead và subagent theo mặc định. Các tiện ích mở rộng đóng gói được đăng ký qua danh sách `plugins:` cấp cao nhất sẽ đóng góp middleware tại các điểm mở rộng ngữ nghĩa. Mã nguồn đóng góp cần kết nối chỉ dành cho lead theo cách lập trình và được commit sẵn có thể sử dụng `build_middlewares(..., custom_middlewares=[AuditMiddleware()])`.
+
+Đối với `create_deerflow_agent`, một điểm neo `@Next` hoặc `@Prev` phải đặt tên một middleware thực sự có mặt trong chuỗi nhỏ hơn này; nếu không, các điểm neo lấy từ danh sách middleware đầy đủ sẽ không thể phân giải.
+
+## Công cụ tùy chỉnh
+
+Thêm các công cụ mới cho agent bằng cách đăng ký chúng trong `config.yaml` dưới mục `tools:`:
+
+```yaml
+tools:
+  - use: mypackage.tools:my_custom_tool
+    api_key: $MY_TOOL_API_KEY
+```
+
+Công cụ của bạn phải là một LangChain `BaseTool` hoặc một hàm được trang trí bằng `@tool`. Nó sẽ được khởi tạo bằng đường dẫn lớp `use:` cùng mọi trường bổ sung từ mục cấu hình.
+
+Đối với các công cụ kiểu cộng đồng, mẫu chuẩn là một hàm hoặc lớp cấp module trả về `BaseTool`:
+
+```python
+# mypackage/tools.py
+from langchain_core.tools import tool
+
+@tool
+def my_custom_tool(query: str) -> str:
+    """Search my custom data source."""
+    return do_search(query)
+```
+
+## Nhà cung cấp sandbox tùy chỉnh
+
+Sandbox có thể được thay thế bằng cách triển khai giao diện `SandboxProvider`:
+
+```python
+from deerflow.sandbox.sandbox_provider import SandboxProvider
+from deerflow.sandbox.sandbox import Sandbox
+
+class MyCustomSandboxProvider(SandboxProvider):
+    def acquire(self, thread_id: str | None = None) -> str:
+        # Return a sandbox_id
+        ...
+
+    def get(self, sandbox_id: str) -> Sandbox | None:
+        # Return the sandbox instance for this id
+        ...
+
+    def release(self, sandbox_id: str) -> None:
+        # Cleanup
+        ...
+```
+
+Sau đó tham chiếu tới nó trong `config.yaml`:
+
+```yaml
+sandbox:
+  use: mypackage.sandbox:MyCustomSandboxProvider
+```
+
+## Lưu trữ bộ nhớ tùy chỉnh
+
+Thay thế bộ nhớ dựa trên tệp bằng bất kỳ kho lưu trữ bền vững nào bằng cách triển khai `MemoryStorage`:
+
+```python
+from typing import Any
+
+from deerflow.agents.memory.backends.deermem.deermem.core.storage import MemoryStorage
+
+
+class RedisMemoryStorage(MemoryStorage):
+    # `create_storage()` builds the class as `cls(config)`, so it must take the backend config.
+    def __init__(self, config) -> None:
+        ...
+
+    # The memory updater calls these with `user_id=` — and `save()` also with
+    # `expected_revision=` — so both extra parameters must stay in the signature.
+    def load(self, agent_name: str | None = None, *, user_id: str | None = None) -> dict[str, Any]:
+        ...
+
+    def reload(self, agent_name: str | None = None, *, user_id: str | None = None) -> dict[str, Any]:
+        ...
+
+    def save(self, memory_data: dict[str, Any], agent_name: str | None = None, *, user_id: str | None = None, expected_revision: int | None = None) -> bool:
+        ...
+```
+
+Cấu hình nó trong `config.yaml`:
+
+```yaml
+memory:
+  backend_config:
+    storage_class: mypackage.storage.RedisMemoryStorage
+```
+
+Khác với `sandbox.use:` ở trên, `storage_class` được phân giải bằng đường dẫn dấu chấm `module.Class` — `RedisMemoryStorage` được tách ra sau dấu chấm cuối cùng, vì vậy giá trị dạng `module:Class` sẽ import thất bại.
+
+## Kỹ năng tùy chỉnh
+
+Skills là điểm mở rộng dễ dàng nhất. Hãy tạo một thư mục dưới `skills/custom/your-skill-name/` kèm một tệp `SKILL.md`. Kỹ năng sẽ được tự động phát hiện ở lần gọi `load_skills()` tiếp theo.
+
+Xem [Kỹ năng (Skills)](/docs/harness/skills) để biết cấu trúc thư mục đầy đủ và định dạng của `SKILL.md`.
+
+## Model tùy chỉnh
+
+Bất kỳ chat model nào tương thích với LangChain đều có thể được sử dụng bằng cách chỉ định nó trong trường `use:`:
+
+```yaml
+models:
+  - name: my-custom-model
+    use: mypackage.models:MyCustomChatModel
+    # Any extra fields are passed as kwargs to the constructor
+    base_url: http://my-model-server:8080
+    api_key: $MY_MODEL_API_KEY
+```
+
+Lớp model phải triển khai giao diện `BaseChatModel` của LangChain.
+
+## Checkpointer tùy chỉnh
+
+Việc lưu trữ bền vững trạng thái thread có thể sử dụng bất kỳ checkpointer nào tương thích với LangGraph:
+
+```yaml
+checkpointer:
+  type: sqlite
+  connection_string: ./my-checkpoints.db
+```
+
+Đối với các backend tùy chỉnh, hãy triển khai giao diện `BaseCheckpointSaver` của LangGraph và cấu hình nó bằng mã nguồn khi khởi tạo `DeerFlowClient`.
+
+## Guardrails
+
+Thêm bước ủy quyền trước khi thực thi cho các lời gọi công cụ thông qua cấu hình `guardrails:`:
+
+```yaml
+guardrails:
+  enabled: true
+  provider:
+    use: deerflow.guardrails.builtin:AllowlistProvider
+    config:
+      denied_tools: ["bash", "write_file"]
+```
+
+Để viết logic guardrail tùy chỉnh, hãy triển khai một lớp có các phương thức `evaluate()` và `aevaluate()` rồi tham chiếu nó qua `use:`.
+
+<Cards num={2}>
+  <Cards.Card
+    title="Hướng dẫn tích hợp"
+    href="/docs/harness/integration-guide"
+  />
+  <Cards.Card title="Cấu hình" href="/docs/harness/configuration" />
+</Cards>

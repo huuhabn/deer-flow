@@ -1,0 +1,112 @@
+---
+title: Tần suất Snapshot
+description: Cách database.checkpoint_delta.snapshot_frequency đánh đổi kích thước checkpoint lấy chi phí tái tạo, tương tác với giới hạn superstep toàn hệ thống của LangGraph, tại sao nó bị đóng băng cùng với chế độ và không bao giờ được đóng dấu vào metadata checkpoint, và thay đổi mặc định từ 1000 xuống 10 cùng các cảnh báo khóa cũ.
+---
+
+import { Callout } from "nextra/components";
+
+# Tần suất Snapshot
+
+Trong chế độ `delta`, một checkpoint lưu các writes, và danh sách thông điệp được tái tạo khi đọc. Một snapshot thông điệp đầy đủ được ghi ra định kỳ để quá trình tái tạo không phải duyệt chuỗi tổ tiên mãi mãi. `database.checkpoint_delta.snapshot_frequency` thiết lập khoảng thời gian đó.
+
+<Callout type="info">
+  Tham số này chỉ áp dụng trong chế độ `delta`. `checkpoint_delta` bị bỏ qua khi
+  `checkpoint_channel_mode` là `full`; xem [Chế độ kênh](/docs/harness/checkpoints/modes).
+</Callout>
+
+## Tham số
+
+| Khóa | Kiểu | Mặc định | Phạm vi | Yêu cầu khởi động lại |
+| --- | --- | --- | --- | --- |
+| `database.checkpoint_delta.snapshot_frequency` | `int` | `10` | `ge=1` (1 trở lên, không có giới hạn trên) | Có |
+
+Một snapshot thông điệp đầy đủ được lưu sau mỗi N lần ghi theo bước (cao hơn = checkpoint nhỏ hơn, tái tạo chậm hơn). Giá trị này đi đến bảng kênh đã biên dịch: trường messages được dựng dưới dạng `DeltaChannel(merge_message_writes, snapshot_frequency=…)`, nên tần suất là thuộc tính của graph đã biên dịch chứ không phải của từng checkpoint riêng lẻ.
+
+```yaml
+database:
+  checkpoint_channel_mode: delta   # snapshot_frequency chỉ có ý nghĩa ở đây
+  checkpoint_delta:
+    snapshot_frequency: 10         # cứ 10 lần ghi theo bước, có một blob _DeltaSnapshot
+```
+
+## Sự đánh đổi
+
+| Tần suất | Kích thước checkpoint | Tái tạo (Materialization) | Trạng thái đã tái tạo |
+| --- | --- | --- | --- |
+| N thấp (ví dụ 1) | Một blob snapshot ở mỗi bước; lợi ích lưu trữ thu hẹp về phía kích thước của chế độ `full` | Duyệt tổ tiên ngắn; đọc nhanh nhất | Giống hệt |
+| Mặc định `10` | Một blob snapshot cho mỗi 10 lần ghi theo bước | Duyệt vừa phải | Giống hệt |
+| N cao | Ít blob nhất, kho lưu trữ nhỏ nhất | Duyệt dài nhất; đọc chậm nhất | Giống hệt |
+
+Tham số này đánh đổi dung lượng lưu trữ lấy chi phí đọc, không bao giờ cho ra một kết quả khác. Một tần suất thấp chụp snapshot danh sách thông điệp thường xuyên hơn nhiều so với mặc định trong khi trạng thái tái tạo vẫn giống hệt, và các bài kiểm tra ghim chặt cả hai vế: tần suất được cấu hình phải đi tới được bảng kênh đã biên dịch, và quá trình tái tạo phải cho ra cùng giá trị ở bất kỳ tần suất nào.
+
+Nó cũng là một tham số dung lượng bậc một, bởi vì các snapshot đó là thứ chi phối tổng lượng giữ lại: với K = `snapshot_frequency`, N lượt giữ lại O(N²/K + N) thay vì O(N²), trong khi payload ghi theo bước độc lập với K. Việc ước lượng kho lưu trữ chỉ dựa trên chi phí theo bước sẽ đánh giá thấp nó; xem [Checkpoint và Delta Channel](/docs/harness/checkpoints) để biết cách suy diễn.
+
+## Tương tác với giới hạn superstep của LangGraph
+
+Việc ghi snapshot được điều khiển bởi hai bộ đếm, và bộ đếm nào chạm ngưỡng trước sẽ kích hoạt:
+
+| Bộ đếm | Phạm vi | Mặc định | Được thiết lập bởi |
+| --- | --- | --- | --- |
+| Số lần cập nhật theo kênh | Kênh này | `snapshot_frequency` (`10`) | `database.checkpoint_delta.snapshot_frequency` |
+| Số supersteps kể từ snapshot cuối | Toàn hệ thống | `5000` | `DELTA_MAX_SUPERSTEPS_SINCE_SNAPSHOT` của LangGraph (biến môi trường `LANGGRAPH_DELTA_MAX_SUPERSTEPS_SINCE_SNAPSHOT`) |
+
+Bộ đếm thứ hai giới hạn độ sâu chạy lại ngay cả đối với một kênh ngừng nhận ghi nhận. Do đó, việc tăng `snapshot_frequency` không thể làm độ sâu chạy lại tăng vô hạn: một thread tiếp tục chạy mà không chạm tới messages vẫn chụp snapshot dưới giới hạn 5000-superstep. Giới hạn đó thuộc về LangGraph, không thuộc mục `database:`, và áp dụng cho mọi delta channel trong tiến trình.
+
+## Đóng băng cùng chế độ, không bao giờ lưu trong checkpoint
+
+Tần suất snapshot được gắn cứng vào bảng kênh của mỗi graph đã biên dịch, không lưu trong checkpoint. Điều đó có những hệ quả vận hành trực tiếp:
+
+| Thực tế | Hệ quả |
+| --- | --- |
+| Thứ tự phân giải là đối số tường minh, rồi đến giá trị đóng băng của tiến trình, rồi đến mặc định cấu hình `10` | Các giá trị tường minh tồn tại cho bài kiểm tra và graph tạm thời; các đường dẫn lắp ráp truyền giá trị tiến trình, nên một bản triển khai đang chạy sẽ biên dịch ở tần suất đã đóng băng |
+| Đóng băng ngay lần dựng graph đầu tiên, cạnh chế độ | Mọi tiến trình dùng chung một cơ sở dữ liệu checkpoint phải dùng cùng giá trị; không có tần suất theo từng checkpoint để so sánh |
+| Một giá trị khác sau đó ném ra `CheckpointModeReconfigurationError("checkpoint_delta.snapshot_frequency is restart-required and cannot change in a running process")` | Chỉnh sửa `config.yaml` không có hiệu lực cho đến khi khởi động lại; lỗi được báo rõ ràng, không âm thầm |
+| Giá trị không dương ném ra `ValueError("snapshot frequency must be positive")` | Hàm trợ giúp đóng băng và kiểm tra cấu hình (`ge=1`) thống nhất với nhau |
+| Giá trị được đọc từ cấu hình ứng dụng, không từ khóa configurable theo từng request | Một giá trị giả mạo hoặc do client cung cấp không thể biên dịch lại bảng kênh |
+
+Tần suất cố ý **không** được đóng dấu vào metadata của checkpoint: hợp đồng dấu hiệu chế độ (vắng mặt = full) và ngữ nghĩa di chuyển full sang delta không bị thay đổi bởi giá trị tần suất. Vì nó vắng mặt trong mọi checkpoint, một tiến trình chạy tần suất khác sẽ âm thầm áp dụng nó cho cùng các thread — đó là lý do giá trị này là trách nhiệm của người vận hành được ghi chú trên trường cấu hình, không phải thứ runtime có thể phát hiện.
+
+Trái ngược với dấu hiệu chế độ, vốn *được* ghi: các delta checkpoint mang `deerflow_checkpoint_channel_mode: "delta"` trong metadata của chúng, và vắng mặt nghĩa là `full`. Tần suất không có dấu hiệu tương đương.
+
+## Hợp đồng hình dạng lưu trữ
+
+| Loại checkpoint | `channel_values.messages` | Nơi chứa payload của bước |
+| --- | --- | --- |
+| Bước không phải snapshot | Vắng mặt — hoàn toàn không có khóa `messages` | Trong các writes theo bước của checkpoint |
+| Bước snapshot | Một blob `_DeltaSnapshot` giữ danh sách | Trong chính checkpoint đó; quá trình duyệt tổ tiên dừng tại đây |
+| Chế độ `full` | Toàn bộ danh sách thông điệp trong mọi checkpoint | Không cần chạy lại |
+
+Hợp đồng được ghim chặt theo hai cách: các checkpoint không phải snapshot không được mang `messages` trong `channel_values`, cứ mỗi `snapshot_frequency` lần cập nhật thì mang một blob `_DeltaSnapshot`, và quá trình tái tạo vẫn chính xác qua cả hai hình dạng; và chốt bảo vệ cấp lưu trữ so sánh hai chế độ qua cùng các lượt: delta mang tối đa một blob snapshot định kỳ, trong khi `full` ghi một blob ở mỗi bước có ghi thông điệp. Vì vậy, một snapshot không phải là một bản sao thừa — trong chế độ delta, nó là payload thông điệp đầy đủ duy nhất tồn tại.
+
+## Thay đổi mặc định: 1000 xuống 10
+
+Tần suất trước đây nằm ở khóa phẳng `database.checkpoint_delta_snapshot_frequency` với mặc định `1000`. Nó đã chuyển sang khóa lồng `database.checkpoint_delta.snapshot_frequency` với mặc định `10` — cùng một trường, nhưng các thread giờ chụp snapshot **thường xuyên hơn 100 lần** theo mặc định. `DeltaChannel` gốc của upstream vẫn mặc định tham số là 1000; DeerFlow luôn truyền một giá trị tường minh, nên không có thread DeerFlow nào dùng mặc định của upstream. Tần suất trước đây vẫn khả dụng bằng cách đặt giá trị tường minh:
+
+```yaml
+database:
+  checkpoint_delta:
+    snapshot_frequency: 1000   # tần suất mặc định trước khi đổi tên
+```
+
+Ba cảnh báo di chuyển có thể xuất hiện khi khóa phẳng cũ vẫn còn hiện diện. Cả ba đều được ghi log, không phải lỗi, và khóa lồng luôn thắng:
+
+| Điều kiện | Cảnh báo (nguyên văn) |
+| --- | --- |
+| Cả hai khóa đều được đặt | `Both database.checkpoint_delta_snapshot_frequency (deprecated) and database.checkpoint_delta.snapshot_frequency are set; the nested key wins.` |
+| `checkpoint_delta` đã là một đối tượng cấu hình | `Ignoring deprecated database.checkpoint_delta_snapshot_frequency because database.checkpoint_delta is already set.` |
+| Giá trị cũ được chuyển tiếp | `database.checkpoint_delta_snapshot_frequency is deprecated; use database.checkpoint_delta.snapshot_frequency instead. Carried the legacy value (%r) forward.` |
+
+`DatabaseConfig` bỏ qua các khóa không xác định, nên nếu không có lớp tương thích này, một `config.yaml` viết theo khóa phẳng cũ sẽ rơi về `10` thay vì giá trị người vận hành đã chọn. Xóa khóa phẳng sau khi khóa lồng đã được đặt sẽ loại bỏ cả ba cảnh báo.
+
+## Chọn một giá trị
+
+Giá trị mặc định không phải là một quy tắc ước lượng tùy tiện: benchmark sản xuất phát ra `snapshot_write_spike` (p99 ghi delta checkpoint trên p50) và `cache_effect_ms` (p50 trạng thái lạnh trừ ấm) làm đầu vào quyết định cho các giá trị mặc định của tần suất snapshot và bộ nhớ đệm accessor trong sản xuất. Benchmark kênh báo cáo số hàng và số byte độc lập với backend cùng thời gian đọc ấm và lạnh, với các tỷ lệ luôn là `delta/full`; các ngưỡng thời gian không phải là cổng CI. Xem [Vận hành Checkpoint](/docs/harness/checkpoints/operations) để biết cách chạy chúng.
+
+Vì giá trị bị đóng băng và phải khớp nhau giữa các tiến trình, hãy thay đổi nó một cách có chủ đích: chọn một tần suất, khởi động lại mọi tiến trình dùng chung cơ sở dữ liệu, và kiểm chứng bằng kiểm tra hình dạng lưu trữ thay vì chỉ theo dõi một request đơn lẻ.
+
+## Liên quan
+
+- [Chế độ kênh](/docs/harness/checkpoints/modes) — ý nghĩa của hai hình dạng lưu trữ đối với việc đọc và ghi.
+- [Bộ nhớ đệm lịch sử](/docs/harness/checkpoints/history-cache) — đường dẫn đọc mà tần suất này phục vụ.
+- [Vận hành](/docs/harness/checkpoints/operations) — lưu giữ, benchmark và lựa chọn backend.
+- [Tài liệu tham khảo](/docs/harness/checkpoints/reference) — bảng khóa cấu hình và lỗi đầy đủ.

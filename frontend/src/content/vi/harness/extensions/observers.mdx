@@ -1,0 +1,366 @@
+---
+title: Vòng đời và Observer
+description: Bốn đóng góp thông báo. Vòng đời tác vụ cho mọi lead run và subagent, các lệnh gọi mô hình hệ thống mà DeerFlow tự thực hiện, bản mô tả và fingerprint của mọi agent được lắp ráp, và sự kiện cho mỗi lần nén ngữ cảnh. Bao gồm thời điểm, payload, kho lưu trữ và hành vi khi lỗi cho từng loại.
+---
+
+import { Callout } from "nextra/components";
+
+# Vòng đời và Observer
+
+Middleware nhìn thấy từng lệnh gọi mô hình và tool bên trong một agent. Bốn loại đóng góp trong chương này nhìn thấy các sự kiện xung quanh và bên cạnh những lệnh gọi đó: một tác vụ bắt đầu và dừng, các lệnh gọi mô hình riêng của DeerFlow, một agent được lắp ráp và ngữ cảnh được nén. Không cái nào trong số chúng có thể thay đổi những gì host làm. Tất cả đều fail-open theo các quy tắc trong [Mô hình Runtime](/docs/harness/extensions/runtime).
+
+| Đóng góp                     | Phương thức registry                     | Thời điểm gọi                            | Sync hay async         | Kho nhận được              |
+| ---------------------------- | ---------------------------------------- | ---------------------------------------- | ---------------------- | -------------------------- |
+| `TaskLifecycleContributor`   | `registry.task_lifecycle()`              | Bắt đầu và dừng của mọi lead run và subagent | async, được await  | Task store                 |
+| `SystemModelCallObserver`    | `registry.system_model_observer()`       | Sau mỗi lệnh gọi mô hình do DeerFlow sở hữu | async              | Task store, hoặc detached  |
+| `AgentAssemblyObserver`      | `registry.agent_assembly_observer()`     | Ở cuối mỗi lần xây dựng agent            | **sync**               | Chỉ app store              |
+| `ContextCompactionObserver`  | `registry.context_compaction_observer()` | Sau mỗi lần tóm tắt                      | async, fire-and-forget | Task store, hoặc detached  |
+
+Mọi ví dụ trên trang này đều đến từ một extension đăng ký cả bốn:
+
+```python
+@extension(api="0.2.0", name="observers")
+def install(registry: ExtensionRegistry, config: Mapping[str, Any]) -> None:
+    registry.task_lifecycle(TaskTimer())
+    registry.system_model_observer(SystemCallLogger())
+    registry.agent_assembly_observer(AssemblyDriftWatcher())
+    registry.context_compaction_observer(CompactionLogger())
+```
+
+## Vòng đời tác vụ (Task lifecycle)
+
+```python
+class TaskLifecycleContributor(Protocol):
+    async def on_task_start(self, app_store: ExtensionData, task_store: ExtensionData, info: TaskInfo) -> None: ...
+    async def on_task_stop(self, app_store: ExtensionData, task_store: ExtensionData, info: TaskInfo, outcome: TaskOutcome) -> None: ...
+```
+
+Một **task** là một lead run hoặc một lần thực thi subagent. `task_store` được tạo cho task đó ngay trước `on_task_start` và là cùng một đối tượng được truyền cho `on_task_stop` của nó cũng như mọi lệnh gọi middleware bên trong nó. Điều này khiến cặp hook này trở thành nơi tự nhiên để thiết lập và tổng kết trạng thái theo từng task.
+
+### Thời điểm
+
+Đối với một **lead run**:
+
+1. Run được tiếp nhận và đánh dấu đã bắt đầu. Một run bị hủy trước điểm này sẽ không nhận hook nào.
+2. `on_task_start` được await, trước khi đồ thị agent được xây dựng.
+3. Agent chạy, bao gồm mọi lần tiếp tục mục tiêu (goal continuation).
+4. Host lưu trạng thái và mức sử dụng token của run, đồng bộ tiêu đề và trạng thái thread, và chạy hook hoàn tất của riêng mình.
+5. `on_task_stop` được await. Rào chắn hoàn tất (finalizing barrier) của run vẫn đang được giữ, nên một run tiếp theo trên cùng thread không thể bắt đầu vòng đời của nó cho đến khi hook của bạn trả về.
+6. Rào chắn được giải phóng và sự kiện kết thúc stream được phát tới client.
+
+Đối với một **subagent**, `on_task_start` được await trước bước đầu tiên của subagent, và `on_task_stop` trong đường dọn dẹp sau khi hợp đồng thuê sandbox (sandbox lease) được giải phóng, bất kể kết quả thế nào.
+
+Cả hai hook dùng chung ngân sách thông báo 3 giây được mô tả trong [Mô hình Runtime](/docs/harness/extensions/runtime). Vì `on_task_stop` chạy trước khi kết thúc stream, một stop hook chậm sẽ làm trễ thời điểm client thấy run hoàn tất.
+
+### TaskInfo
+
+| Trường           | Lead run                                   | Subagent                                                  |
+| ---------------- | ------------------------------------------ | --------------------------------------------------------- |
+| `task_id`        | Run id                                     | Subagent execution id                                     |
+| `run_id`         | Run id                                     | Run id của run cha                                        |
+| `thread_id`      | Thread id                                  | Thread id của thread cha                                  |
+| `kind`           | `"lead"`                                   | `"subagent"`                                              |
+| `parent_task_id` | `None`                                     | Run id cha, chính là `task_id` của lead task              |
+| `agent_name`     | ID của assistant hoặc custom agent         | Tên subagent, chẳng hạn `general-purpose`                 |
+| `resumed`        | `False`                                    | `False`                                                   |
+| `metadata`       | Bản sao chỉ-đọc metadata của run           | Rỗng                                                      |
+| `stop`           | `None` lúc bắt đầu; một `TaskStopDetail` lúc dừng | `None` lúc bắt đầu; một `TaskStopDetail` lúc dừng |
+
+Đối với run theo lịch (scheduled run), `metadata` mang theo `scheduled_task_id`, `scheduled_task_run_id` và `scheduled_trigger`, giúp observer phân biệt được nó với một run tương tác.
+
+<Callout type="info">
+  `resumed` là một phần của contract nhưng host hiện tại không bao giờ đặt nó
+  thành `True`. Đừng dựa vào nó để phát hiện các lần tiếp tục vào lúc này.
+</Callout>
+
+Đối với subagent, `task_store.scope_id` là tool-call id ủy quyền khi có, không nhất thiết bằng `info.task_id`. Hãy dùng `info.task_id` làm định danh của task.
+
+Một subagent mà executor của nó không có `run_id`, điều xảy ra dưới LangGraph Server độc lập hoặc các lời gọi factory trực tiếp, sẽ bỏ qua cả hai hook và ghi một dòng debug.
+
+### TaskOutcome
+
+| Kết quả     | Lead run                                           | Subagent                                  |
+| ----------- | -------------------------------------------------- | ----------------------------------------- |
+| `completed` | Trạng thái `success`                               | Trạng thái `completed`                    |
+| `aborted`   | Run đã bị dừng, hoặc trạng thái là `interrupted`   | Trạng thái `cancelled`                    |
+| `failed`    | Mọi trường hợp khác, chẳng hạn `error`             | Mọi trường hợp khác, bao gồm timeout      |
+
+Ánh xạ này chủ đích mang tính thận trọng. Một subagent chạm ngưỡng ngân sách token hoặc số lượt vẫn có thể là `completed`.
+
+### TaskStopDetail
+
+`info.stop` mang theo chi tiết đằng sau kết quả. Host quyết định trạng thái của một lead run sau khi đồ thị đã kết thúc (một mô hình lỗi sau khi thử lại vẫn kết thúc đồ thị bình thường), nên tracing dựa trên callback không thể thấy được nó; `on_task_stop` chạy sau khi host đã thử lưu nó.
+
+| Trường         | Lead run                                                                 | Subagent                                                  |
+| -------------- | ------------------------------------------------------------------------ | --------------------------------------------------------- |
+| `status`       | Trạng thái run: `success`, `error`, `timeout`, `interrupted` hoặc `waiting_for_input` | `completed`, `failed`, `cancelled` hoặc `timed_out` |
+| `error`        | Thông báo lỗi ngắn được lưu trên run, nếu có                             | Thông báo lỗi của lần thực thi, nếu có                    |
+| `goal_verdict` | Bản sao chỉ-đọc phán quyết của bộ đánh giá mục tiêu khi mục tiêu được đánh giá | `None`                                              |
+| `persisted`    | `False` khi host không thể xác nhận thao tác ghi kết thúc                | `True`                                                    |
+
+`waiting_for_input` là một khoảng dừng có thể tiếp tục, không phải lỗi kết thúc: run dừng để chờ phê duyệt hoặc câu hỏi cho người dùng, và outcome thô của nó là `failed`. Hãy đọc `stop.status` để phân biệt hai trường hợp; việc trả lời yêu cầu sẽ bắt đầu một run mới với start và stop riêng.
+
+Với `persisted=False`, run store đã từ chối thao tác ghi kết thúc hoặc worker đã mất quyền sở hữu run. Khi đó `status` là trạng thái tạm của worker, và run đã lưu có thể vẫn ghi `running` hoặc mang kết quả của worker khác. Hãy giải phóng trạng thái theo từng task như bình thường, nhưng đừng báo cáo trạng thái đó là kết quả cuối cùng.
+
+Một run theo lịch có mục tiêu (goal objective) được tính là chưa đạt khi `status` là `success` nhưng `goal_verdict` bị thiếu hoặc không phải `satisfied`. `stop` chỉ được đặt trên `info` truyền vào `on_task_stop`; `TaskInfo` trong task store vẫn giữ `stop=None`. `stop` và `metadata` bị loại trừ khỏi phép so sánh bằng và băm, nên `info` lúc dừng tìm thấy được trạng thái bạn đã lưu dưới `info` lúc bắt đầu. Cả hai đều là snapshot `ReadOnlyDict`: các mapping lồng nhau đều chỉ-đọc và danh sách trở thành tuple, đồng thời `dataclasses.asdict()` và `json.dumps()` hoạt động trên chúng.
+
+### Ví dụ
+
+```python
+@dataclass
+class RunClock:
+    started: float
+
+
+@dataclass
+class OutcomeTally:
+    counts: dict[str, int] = field(default_factory=dict)
+    _lock: Lock = field(default_factory=Lock, repr=False)
+
+    def add(self, kind: str, outcome: TaskOutcome) -> None:
+        with self._lock:
+            key = f"{kind}:{outcome.value}"
+            self.counts[key] = self.counts.get(key, 0) + 1
+
+
+class TaskTimer:
+    async def on_task_start(self, app_store: ExtensionData, task_store: ExtensionData, info: TaskInfo) -> None:
+        import time
+
+        task_store.set(RunClock(time.monotonic()))
+
+    async def on_task_stop(
+        self,
+        app_store: ExtensionData,
+        task_store: ExtensionData,
+        info: TaskInfo,
+        outcome: TaskOutcome,
+    ) -> None:
+        import time
+
+        clock = task_store.get(RunClock)
+        elapsed = time.monotonic() - clock.started if clock is not None else float("nan")
+        app_store.get_or_init(OutcomeTally, OutcomeTally).add(info.kind, outcome)
+        logger.info("%s %s in thread %s ended %s after %.2fs", info.kind, info.task_id, info.thread_id, outcome.value, elapsed)
+```
+
+Trạng thái theo từng task đi vào `task_store` và biến mất cùng task; phần tổng hợp đi vào `app_store`. Luôn xử lý trường hợp thiếu giá trị trong `on_task_stop`: nếu một contributor khác dùng hết ngân sách, `on_task_start` của bạn có thể đã bị bỏ qua.
+
+## Các lệnh gọi mô hình hệ thống (System model calls)
+
+```python
+class SystemModelCallObserver(Protocol):
+    async def on_system_model_call(
+        self,
+        app_store: ExtensionData,
+        task_store: ExtensionData,
+        kind: SystemOperationKind,
+        request: SystemModelRequest,
+        result: SystemModelResult,
+    ) -> None: ...
+```
+
+DeerFlow tự thực hiện một số lệnh gọi mô hình, nằm ngoài chuỗi gọi mô hình của agent, nên middleware không bao giờ thấy chúng. Observer này báo cáo các lệnh gọi đó:
+
+| `kind`          | Lệnh gọi                                                     | Cách báo cáo                                         | Kho lưu trữ          |
+| --------------- | ------------------------------------------------------------ | ---------------------------------------------------- | -------------------- |
+| `goal`          | Đánh giá hoàn thành mục tiêu sau một lượt agent              | Được await nội tuyến (inline)                        | Lead task store      |
+| `title`         | Tạo tiêu đề thread                                           | Được await nội tuyến                                 | Task store hiện tại  |
+| `summarization` | Mỗi lần thử mô hình tóm tắt, bao gồm cả mô hình dự phòng     | Được await nội tuyến                                 | Task store hiện tại  |
+| `memory`        | Trích xuất bộ nhớ bởi memory worker                          | Gửi vào vòng lặp thông báo, không await              | Thường là detached   |
+
+Chỉ đường async của quá trình tóm tắt được quan sát. Đường sync `compact_state` không thể chạm tới từ runtime của Gateway và không báo cáo gì.
+
+### Payload
+
+`SystemModelRequest` được chụp trước lệnh gọi:
+
+| Trường          | Ý nghĩa                                                                                  |
+| --------------- | ---------------------------------------------------------------------------------------- |
+| `messages`      | Luôn là một tuple. Goal và memory truyền danh sách tin nhắn; title và summarization truyền một chuỗi prompt, trở thành tuple một phần tử |
+| `model_name`    | Tên mô hình mà lệnh gọi sử dụng, khi biết được                                           |
+| `invoke_config` | Cấu hình runnable của lệnh gọi khi nó là mapping, ngược lại là `None`                    |
+
+`SystemModelResult` được chụp sau đó:
+
+| Trường        | Ý nghĩa                                                            |
+| ------------- | ------------------------------------------------------------------ |
+| `response`    | Phản hồi của provider khi thành công, ngược lại là `None`          |
+| `error`       | Ngoại lệ khi thất bại hoặc bị hủy, ngược lại là `None`             |
+| `duration_ms` | Thời gian thực tế (wall time) của lệnh gọi                         |
+
+Việc chuẩn hóa `messages` rất quan trọng: nếu không có nó, việc lặp qua một chuỗi prompt sẽ duyệt từng ký tự.
+
+### Các đường kết thúc
+
+Mọi đường kết thúc đều được báo cáo, và host nhận nguyên vẹn kết quả hoặc ngoại lệ của chính lệnh gọi đó:
+
+- **Thành công** và **thất bại** thông báo tới các observer nội tuyến, sau khi lệnh gọi trả về hoặc ném lỗi.
+- **Hủy bỏ** là chuyện bình thường. Dừng một run, hoặc gửi tin nhắn tiếp theo làm ngắt nó, sẽ hủy các lệnh gọi goal và summarization đang bay sau khi token của provider đã bị tiêu tốn. Việc await observer lúc đó sẽ bị ngắt bởi một lần hủy lặp lại, nên host gửi thông báo vào vòng lặp thông báo mà không chờ đợi và ném lại cancellation. `result.error` là `CancelledError`. Host không có vòng lặp đã đăng ký, hoặc đang tắt máy, sẽ bỏ qua các quan sát này.
+
+<Callout type="warning">
+  Các thông báo nội tuyến cho `goal`, `title` và `summarization` được await
+  mà không có ngân sách thời gian, nằm ngay trên đường chạy của run. Một
+  observer chậm sẽ làm trễ việc tạo tiêu đề, tóm tắt hoặc quyết định mục tiêu
+  mà nó quan sát. Hãy giữ observer này ở mức đếm và ghi log, và chuyển mọi
+  thứ chậm hơn sang một dịch vụ.
+</Callout>
+
+### Ví dụ
+
+```python
+class SystemCallLogger:
+    async def on_system_model_call(
+        self,
+        app_store: ExtensionData,
+        task_store: ExtensionData,
+        kind: SystemOperationKind,
+        request: SystemModelRequest,
+        result: SystemModelResult,
+    ) -> None:
+        status = "failed" if result.error is not None else "ok"
+        logger.info(
+            "system %s call on %s: %s in %.0f ms (%d message(s), scope %s)",
+            kind.value,
+            request.model_name,
+            status,
+            result.duration_ms or 0.0,
+            len(request.messages),
+            task_store.scope_id,
+        )
+```
+
+```text
+system title call on gpt-4o-mini: ok in 612 ms (1 message(s), scope 7f3c...)
+system goal call on gpt-4o-mini: ok in 890 ms (2 message(s), scope 7f3c...)
+```
+
+## Lắp ráp Agent (Agent assembly)
+
+```python
+class AgentAssemblyObserver(Protocol):
+    def on_agent_assembled(self, app_store: ExtensionData, descriptor: AgentAssemblyDescriptor) -> None: ...
+```
+
+Khi host xây dựng một agent, nó quyết định mô hình hiệu lực, kết xuất system prompt, lọc các tool qua bước phân quyền và kết hợp stack middleware, tất cả trong một lời gọi đồng bộ. Không thông tin nào trong đó có thể khôi phục được về sau. Do đó host phát ra một `AgentAssemblyDescriptor` ở cuối mỗi lần xây dựng, thường nghĩa là một lần cho mỗi lead run và một lần cho mỗi lần thực thi subagent.
+
+Đây là đóng góp **đồng bộ** duy nhất: việc xây dựng agent là đồng bộ và không có event loop để await. Observer phải nhẹ và không được block. Nó chỉ nhận app store. Khi không có assembly observer nào được đăng ký, host bỏ qua hoàn toàn việc tạo descriptor.
+
+### Descriptor
+
+| Trường                | Ý nghĩa                                                                               | Trong fingerprint |
+| --------------------- | ------------------------------------------------------------------------------------- | ----------------- |
+| `namespace`           | `"deerflow"`                                                                          | có                |
+| `agent_name`          | `lead-agent`, tên custom agent, `bootstrap`, hoặc tên subagent                        | có                |
+| `requested_model`     | Mô hình mà caller yêu cầu, nếu có                                                     | **không**         |
+| `effective_model`     | Mô hình thực sự đi tới provider                                                       | có                |
+| `model_parameters`    | Các thiết lập mô hình ảnh hưởng hành vi; các trường định danh và trình bày bị loại trừ | có                |
+| `thinking_enabled`, `reasoning_effort` | Các thiết lập suy luận đã phân giải                                  | có                |
+| `base_prompt_hash`    | `canonical_hash` của system prompt đã kết xuất                                        | có                |
+| `tools`               | Một `ToolDescriptor` cho mỗi tool được gắn: `name`, `description_hash`, `schema_hash`, `source`, `mcp_server`, `mcp_transport` | có, sắp xếp theo tên |
+| `middlewares`         | Một `MiddlewareDescriptor` cho mỗi mục trong stack: `name`, `module`, `policy_parameters`, `extension` | có, **theo thứ tự stack** |
+| `deferred_tool_names` | Các tool ẩn sau tool search                                                           | có, đã sắp xếp    |
+| `enabled_skills`      | Tên các skill đang bật                                                                | có, đã sắp xếp    |
+| `effective_policies`  | Các giới hạn như recursion limit, prompt template id và mã băm skill-catalog          | có                |
+| `build`               | `package_version`, `image_digest`, `git_commit` của host                              | **không**         |
+
+`descriptor.fingerprint` là mã băm SHA-256 trên các trường được đánh dấu có. Nó trả lời câu hỏi "có điều gì về cách agent này hành xử đã thay đổi không?":
+
+- Tool và skill được sắp xếp vì thứ tự lắp ráp của chúng mang tính ngẫu nhiên. Middleware giữ nguyên thứ tự stack vì thứ tự quyết định cái nào bọc cái nào.
+- `build` bị loại trừ để việc triển khai lại cùng một cấu hình vẫn giữ nguyên mọi fingerprint. Hãy so sánh trực tiếp `build` khi bạn cần biết host đã thay đổi.
+- `requested_model` bị loại trừ vì chỉ `effective_model` đi tới provider.
+- Một middleware đóng góp được mô tả bởi lớp mà nó bọc, và trường `extension` của nó nêu tên entry point đóng góp, nên hai middleware của hai extension không bao giờ gộp thành một mục.
+
+`image_digest` và `git_commit` lấy từ các biến môi trường `DEER_FLOW_IMAGE_DIGEST` và `DEER_FLOW_GIT_COMMIT` và mang giá trị `unknown` khi chưa được đặt.
+
+### Khai báo chính sách cho middleware của bạn
+
+Theo mặc định, host mô tả một middleware bằng cách thăm dò một tập cố định các thuộc tính công khai. Thay vào đó, hãy khai báo các tham số làm thay đổi hành vi middleware của bạn, để khi chúng đổi thì fingerprint cũng đổi:
+
+```python
+class ToolTimer(AgentMiddleware):
+    def __init__(self, slow_ms: float) -> None:
+        super().__init__()
+        self.slow_ms = slow_ms
+
+    def release_policy_parameters(self) -> dict[str, object]:
+        return {"slow_ms": self.slow_ms}
+```
+
+Khi đó descriptor ghi nhận `MiddlewareDescriptor(name="ToolTimer", ..., policy_parameters={"slow_ms": 200}, extension="deerflow_extension_hello:install")`. Giá trị phải tuần tự hóa được sang JSON: hãy băm văn bản dài thay vì nhúng trực tiếp. Gói contract cũng xuất các helper mà host sử dụng, để extension tính ra mã băm giống hệt:
+
+- `canonical_json(value)`: JSON với khóa đã sắp xếp và không có khoảng trắng thừa. Ném `TypeError` với giá trị không tuần tự hóa được thay vì lùi về `repr`.
+- `canonical_hash(value)`: chuỗi hex SHA-256 của `canonical_json(value)`.
+- `collect_release_policies(middlewares)`: mọi khai báo trong một stack, đánh khóa theo tên lớp. Lớp lặp lại có tên `Name#2` v.v., và khai báo ném lỗi được ghi nhận là `{"error": "<Type>"}` thay vì bị bỏ qua.
+
+### Ví dụ
+
+```python
+@dataclass
+class Fingerprints:
+    by_agent: dict[str, str] = field(default_factory=dict)
+    _lock: Lock = field(default_factory=Lock, repr=False)
+
+    def swap(self, agent: str, fingerprint: str) -> str | None:
+        with self._lock:
+            previous = self.by_agent.get(agent)
+            self.by_agent[agent] = fingerprint
+            return previous
+
+
+class AssemblyDriftWatcher:
+    def on_agent_assembled(self, app_store: ExtensionData, descriptor: AgentAssemblyDescriptor) -> None:
+        previous = app_store.get_or_init(Fingerprints, Fingerprints).swap(descriptor.agent_name, descriptor.fingerprint)
+        if previous is not None and previous != descriptor.fingerprint:
+            logger.warning("agent %s changed: %s -> %s", descriptor.agent_name, previous[:12], descriptor.fingerprint[:12])
+```
+
+Ngoại lệ từ observer được ghi log và agent vẫn được xây dựng bình thường.
+
+## Nén ngữ cảnh (Context compaction)
+
+```python
+class ContextCompactionObserver(Protocol):
+    async def on_context_compacted(self, app_store: ExtensionData, task_store: ExtensionData, event: CompactionEvent) -> None: ...
+```
+
+Quá trình tóm tắt thay thế nhiều tin nhắn bằng một bản tóm tắt. Sau đó, không có gì trong trạng thái ghi lại những tin nhắn nào đã tạo thành bản tóm tắt đó. Host nắm bắt ánh xạ đó tại khoảnh khắc duy nhất mà nó còn tồn tại: ngay trước lệnh gọi tóm tắt, nó băm từng tin nhắn sắp bị loại bỏ, và sau khi bản tóm tắt được tạo, nó phát ra một `CompactionEvent`.
+
+| Trường                    | Ý nghĩa                                                             |
+| ------------------------- | ------------------------------------------------------------------- |
+| `transform_kind`          | `"summarization"`                                                   |
+| `transform_version`       | `"1"`                                                               |
+| `source_content_hashes`   | `canonical_hash(message.content)` cho từng tin nhắn bị xóa, theo thứ tự |
+| `output_content_hash`     | `canonical_hash` của văn bản tóm tắt                                |
+| `compacted_message_count` | Số lượng tin nhắn đã bị xóa                                         |
+| `kept_message_count`      | Số lượng tin nhắn được giữ lại                                      |
+| `task_id`                 | Task nơi diễn ra việc nén, hoặc `None` bên ngoài task               |
+| `run_id`                  | Run của task đó, hoặc `None`                                        |
+| `thread_id`               | Thread của task đó, hoặc `None`                                     |
+
+Để đối chiếu một sự kiện với các tin nhắn bạn đang giữ, hãy băm theo đúng cách tương tự: `canonical_hash(message.content)`, truyền trực tiếp chính `content`. Đừng bao giờ chuyển sang chuỗi trước, vì nội dung đa phương thức là một danh sách các dict và `str()` phụ thuộc vào thứ tự khóa. Đừng cố tìm lại bản tóm tắt sau đó bằng cách băm những gì mô hình được hiển thị: prompt mang theo một bản kết xuất bị giới hạn độ dài và đã escape của bản tóm tắt, mã băm của nó sẽ không khớp `output_content_hash`.
+
+Thông báo này là fire-and-forget. Nó được điều phối tới vòng lặp thông báo mà không làm chặn lượt chạy mô hình. Bên trong một lead run hoặc subagent, observer nhận kho lưu trữ của task đó, và `task_id`, `run_id`, `thread_id` được sao chép từ `TaskInfo` mà host giữ trong đó, nên bạn có thể đánh khóa một lần nén theo `(thread_id, run_id)` thay vì khớp mã băm. Một lệnh `/compact` thủ công chạy bên ngoài mọi task, nên observer nhận một kho **detached** và cả ba ID đều là `None`. Một subagent được khởi chạy không có run cha truyền kho riêng của nó nhưng không có `TaskInfo`, nên các ID của nó cũng là `None`. Khi không có compaction observer nào được đăng ký, host cũng bỏ qua luôn lượt băm.
+
+### Ví dụ
+
+```python
+class CompactionLogger:
+    async def on_context_compacted(self, app_store: ExtensionData, task_store: ExtensionData, event: CompactionEvent) -> None:
+        logger.info(
+            "%s v%s folded %d message(s) into summary %s, kept %d (run %s)",
+            event.transform_kind,
+            event.transform_version,
+            event.compacted_message_count,
+            event.output_content_hash[:12],
+            event.kept_message_count,
+            event.run_id or "none",
+        )
+```
+
+## Lỗi thường gặp
+
+- **Thực hiện I/O trong một hook.** Lifecycle hook dùng chung ngân sách 3 giây; thông báo system-model nội tuyến không có ngân sách và nằm trên đường chạy của run; assembly observer làm chặn quá trình xây dựng. Hãy đệm dữ liệu vào một kho lưu trữ và xả từ một [dịch vụ](/docs/harness/extensions/services-and-routes).
+- **Giữ trạng thái trên kho detached.** Nó bị loại bỏ ngay sau thông báo. Dùng app store cho bất kỳ thứ gì cần tồn tại lâu dài.
+- **Giả định start đồng nghĩa với có stop.** Một lần start bị bỏ qua (hết ngân sách) hoặc một run bị hủy trước khi bắt đầu tạo ra các chuỗi bất đối xứng. Hãy làm cho `on_task_stop` chịu được trường hợp thiếu trạng thái.
+- **Coi fingerprint là ID triển khai.** Nó chủ đích bỏ qua `build`. Hãy đọc `descriptor.build` để nhận diện binary của host.

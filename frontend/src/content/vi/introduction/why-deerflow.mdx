@@ -1,0 +1,77 @@
+---
+title: Tại sao chọn DeerFlow
+description: DeerFlow ra đời vì các hệ thống agent hiện đại cần nhiều hơn một vòng lặp chat. Một agent hữu ích phải biết lập kế hoạch dài hạn, chia nhỏ công việc thành các tác vụ con, sử dụng tools, thao tác tệp, chạy mã nguồn an toàn và bảo toàn đủ ngữ cảnh để giữ sự mạch lạc xuyên suốt một tác vụ phức tạp. DeerFlow được xây dựng để cung cấp nền tảng runtime đó.
+---
+
+import { Callout } from "nextra/components";
+
+# Tại sao chọn DeerFlow
+
+<Callout type="info" emoji="🦌">
+  DeerFlow khởi đầu từ bài toán nghiên cứu chuyên sâu (deep research), nhưng đã phát triển thành một runtime tổng quát cho các agent dài hạn cần skills, memory, tools và khả năng điều phối.
+</Callout>
+
+DeerFlow ra đời vì các hệ thống agent hiện đại cần nhiều hơn một vòng lặp chat. Một agent hữu ích phải biết lập kế hoạch dài hạn, chia nhỏ công việc thành các tác vụ con, sử dụng tools, thao tác tệp, chạy mã nguồn an toàn và bảo toàn đủ ngữ cảnh để giữ sự mạch lạc xuyên suốt một tác vụ phức tạp. DeerFlow được xây dựng để cung cấp nền tảng runtime đó.
+
+## Khởi đầu từ nghiên cứu chuyên sâu
+
+Phiên bản đầu tiên của DeerFlow được thiết kế xoay quanh một mục tiêu cụ thể: tạo ra kết quả nghiên cứu thực sự thay vì các bản tóm tắt chatbot hời hợt. Ý tưởng ban đầu là để một hệ thống AI làm việc giống như một nhóm nghiên cứu: lập kế hoạch, thu thập nguồn tài liệu, đối chiếu phát hiện và bàn giao một kết quả có cấu trúc với chiều sâu hữu ích.
+
+Cách tiếp cận đó đã phát huy hiệu quả, nhưng dự án nhanh chóng bộc lộ một điều quan trọng hơn. Các đội ngũ không chỉ dùng DeerFlow cho nghiên cứu. Họ còn tùy biến nó cho phân tích dữ liệu, tạo báo cáo, tự động hóa nội bộ, workflow vận hành và các tác vụ khác cũng đòi hỏi thực thi nhiều bước.
+
+Điểm chung rất rõ ràng: phần giá trị không chỉ nằm ở riêng workflow nghiên cứu, mà nằm ở các năng lực runtime bên dưới nó.
+
+## Nghiên cứu là skill đầu tiên, không phải toàn bộ hệ thống
+
+Sự dịch chuyển trong cách sử dụng đó dẫn đến một kết luận then chốt: nghiên cứu chuyên sâu nên được xem là một năng lực bên trong một agent runtime rộng lớn hơn, chứ không phải định nghĩa cho toàn bộ sản phẩm.
+
+Vì vậy, DeerFlow đã tiến hóa từ một dự án xoay quanh một mẫu nghiên cứu đơn lẻ thành một harness đa năng cho các agent chạy dài hạn. Trong mô hình này, nghiên cứu vẫn rất quan trọng, nhưng nó trở thành một skill trong số nhiều skill khác thay vì hình hài cố định của hệ thống.
+
+Đó là lý do DeerFlow được mô tả như một **harness** thay vì chỉ là một framework hay chỉ là một ứng dụng.
+
+## Tại sao harness lại quan trọng
+
+Harness là một runtime có định hướng rõ ràng dành cho agent. Nó không chỉ cung cấp các lớp trừu tượng. Nó đóng gói hạ tầng mà một agent cần để thực hiện công việc hữu ích trong môi trường thực tế.
+
+Đối với DeerFlow, điều đó có nghĩa là kết hợp các thành phần cốt lõi cần thiết cho việc thực thi dài hạn:
+
+- **Skills** cho các năng lực đặc thù theo tác vụ, chỉ được nạp khi cần thiết.
+- **Thực thi trong Sandbox** để agent có thể làm việc với tệp, chạy lệnh và tạo artifact một cách an toàn.
+- **Subagents** để công việc phức tạp có thể được phân rã và thực thi song song.
+- **Memory** để hệ thống có thể lưu giữ tùy chọn người dùng và ngữ cảnh lặp lại xuyên suốt các phiên.
+- **Quản lý Context** để các tác vụ dài vẫn kiểm soát được ngay cả khi hội thoại và đầu ra phình to.
+
+Đây là những khối xây dựng giúp một agent trở nên hữu ích vượt ra ngoài một lượt trao đổi hỏi-đáp đơn lẻ.
+
+## Tại sao DeerFlow vượt ra khỏi các đồ thị đa-agent cố định
+
+Các hệ thống agent trước đây thường mô hình hóa công việc dưới dạng một đồ thị cố định gồm các vai trò chuyên biệt. Cách tiếp cận đó có thể hiệu quả cho một workflow hẹp, nhưng trở nên cứng nhắc ngay khi người dùng muốn hệ thống xử lý phạm vi tác vụ rộng hơn.
+
+DeerFlow chuyển sang một kiến trúc khác: một lead agent kết hợp với middleware, tools và các subagent được gọi linh hoạt. Cách này giúp hệ thống dễ mở rộng hơn vì các năng lực mới có thể được đưa vào dưới dạng skills, tools hoặc chính sách runtime thay vì phải thiết kế lại toàn bộ đồ thị điều phối.
+
+Sự dịch chuyển kiến trúc này phản ánh động lực chính đằng sau DeerFlow: xây dựng lớp runtime có thể tái sử dụng trước, rồi để nhiều workflow vận hành trên đó.
+
+## DeerFlow được xây dựng cho công việc dài hạn
+
+DeerFlow xuất phát từ một quan điểm cụ thể về agent: những hệ thống giá trị nhất không phải là những hệ thống tạo ra một câu trả lời đơn lẻ nhanh nhất, mà là những hệ thống có thể duy trì năng suất xuyên suốt một chuỗi hành động dài hơn.
+
+Một long-horizon agent cần làm nhiều hơn việc chỉ phản hồi. Nó cần:
+
+1. quyết định cần làm gì tiếp theo,
+2. theo dõi trạng thái trung gian,
+3. lưu trữ công việc bên ngoài context của model khi cần thiết,
+4. phục hồi khỏi sự phức tạp mà không bị mất phương hướng, và
+5. trả về một artifact mà con người có thể xem xét, tinh chỉnh hoặc tiếp tục phát triển.
+
+Đó chính là nhóm bài toán mà DeerFlow được thiết kế để giải quyết.
+
+## Mục tiêu
+
+Mục tiêu của DeerFlow là cung cấp một nền tảng vững chắc để xây dựng và vận hành các hệ thống agent thực sự làm được việc.
+
+Nếu bạn đang đánh giá DeerFlow, ý tưởng quan trọng cần nhớ là: DeerFlow không chỉ là một bản demo nghiên cứu và cũng không chỉ là một lớp giao diện bọc quanh một LLM. Nó là một runtime harness cho các agent cần skills, memory, tools, tính cô lập và khả năng điều phối để hoàn thành các tác vụ thực tế.
+
+<Cards num={2}>
+  <Cards.Card title="Khái niệm cốt lõi" href="/docs/introduction/core-concepts" />
+  <Cards.Card title="Harness và App" href="/docs/introduction/harness-vs-app" />
+</Cards>

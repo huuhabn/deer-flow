@@ -1,0 +1,204 @@
+---
+title: Khắc phục sự cố
+description: Các vấn đề về checkpoint được lập chỉ mục theo triệu chứng. Sự không khớp chế độ và lỗi yêu cầu khởi động lại, cấu hình dường như bị bỏ qua, lưu trữ không thu nhỏ lại, lỗi chạy lại lịch sử và regenerate, lỗi Postgres và redis, các từ chối tích hợp và bộ đếm bộ nhớ đệm không bao giờ trúng, mỗi mục kèm nguyên nhân, cách sửa và vấn đề upstream được ghim.
+---
+
+import { Callout } from "nextra/components";
+
+# Khắc phục sự cố
+
+Chương này được sắp xếp theo **những gì bạn thấy**. Mỗi mục đưa ra nguyên nhân, cách sửa và — ở những nơi hành vi là lỗi upstream — vấn đề và phiên bản phụ thuộc được ghim, để bạn có thể đối chiếu với bản dựng của mình.
+
+## Chỉ mục triệu chứng
+
+| Triệu chứng | Nguyên nhân khả dĩ nhất | Mục |
+| --- | --- | --- |
+| `409` từ thao tác đọc state/history/thread | một tiến trình chế độ full đang đọc một delta thread | [HTTP 409 trên một delta thread](#http-409-trên-một-delta-thread) |
+| Một yêu cầu chạy trả về `500` trước khi tiếp nhận | luồng run-event của thread rỗng, nên lần đọc khởi tạo chạy dưới cổng chế độ | [HTTP 409 trên một delta thread](#http-409-trên-một-delta-thread) |
+| Một phiên chạy thất bại với thông báo yêu cầu khởi động lại | một chỉnh sửa cấu hình mà tiến trình đã đóng băng từ chối khi dựng graph | [Một phiên chạy thất bại sau khi sửa cấu hình](#một-phiên-chạy-thất-bại-sau-khi-sửa-cấu-hình) |
+| Một chỉnh sửa cấu hình dường như bị bỏ qua | chế độ và tần suất bị đóng băng lúc dựng agent | [Một thay đổi cấu hình dường như không có hiệu lực](#một-thay-đổi-cấu-hình-dường-như-không-có-hiệu-lực) |
+| Một chỉnh sửa bộ nhớ đệm lịch sử dường như bị bỏ qua | bộ nhớ đệm được dựng cùng checkpointer lúc khởi động | [Một thay đổi bộ nhớ đệm lịch sử dường như không có hiệu lực](#một-thay-đổi-bộ-nhớ-đệm-lịch-sử-dường-như-không-có-hiệu-lực) |
+| Token usage là null hoặc `/runs/wait` che giấu sự không khớp chế độ | các route đó không ánh xạ chốt bảo vệ chế độ | [Không khớp chế độ checkpoint trên các endpoint phụ trợ](#không-khớp-chế-độ-checkpoint-trên-các-endpoint-phụ-trợ) |
+| Delta không làm thu nhỏ lưu trữ | vẫn ở chế độ full, hoặc bảng writes chưa được tính | [Delta không làm thu nhỏ lưu trữ](#delta-không-làm-thu-nhỏ-lưu-trữ) |
+| Tái tạo chậm đi | tần suất snapshot bị tăng lên quá cao | [Tái tạo chậm đi sau khi tăng tần suất](#tái-tạo-chậm-đi-sau-khi-tăng-tần-suất) |
+| Câu trả lời bị thay thế quay lại sau khi regenerate | chạy lại delta fork (#4458) | [Câu trả lời cũ xuất hiện trở lại sau khi regenerate](#câu-trả-lời-cũ-xuất-hiện-trở-lại-sau-khi-regenerate) |
+| Thứ tự lịch sử khác với phiên chạy trực tiếp | thứ tự chạy lại của upstream (#8382) | [Thứ tự lịch sử khác với phiên chạy trực tiếp](#thứ-tự-lịch-sử-khác-với-phiên-chạy-trực-tiếp) |
+| Postgres hydrate các checkpoint cũ thành rỗng | duyệt phân trang của upstream (#8448) | [Postgres hydrate các checkpoint cũ thành rỗng](#postgres-hydrate-các-checkpoint-cũ-thành-rỗng) |
+| Bộ nhớ đệm `redis` bị từ chối trên TUI | đường dẫn đồng bộ chỉ hỗ trợ `memory` | [Bộ nhớ đệm `redis` bị từ chối trên đường dẫn TUI hoặc embedded](#bộ-nhớ-đệm-redis-bị-từ-chối-trên-đường-dẫn-tui-hoặc-embedded) |
+| Bộ đếm bộ nhớ đệm không bao giờ trúng | bộ nhớ đệm bị tắt, sai chế độ hoặc mọi lần đọc đều mới | [Các bộ đếm bộ nhớ đệm không bao giờ trúng](#các-bộ-đếm-bộ-nhớ-đệm-không-bao-giờ-trúng) |
+| `create_deerflow_agent` từ chối delta | delta kèm checkpointer bị từ chối | [`create_deerflow_agent` từ chối delta kèm checkpointer](#create_deerflow_agent-từ-chối-delta-kèm-checkpointer) |
+
+## Cổng chế độ và cấu hình
+
+### HTTP 409 trên một delta thread
+
+**Triệu chứng**: một thao tác đọc state, history hoặc thread trả về `409` với
+
+```
+{"detail": "Thread <thread_id>: Thread requires delta mode; materialize and convert its checkpoints before using full mode."}
+```
+
+**Nguyên nhân**: một tiến trình chạy `full` đã đọc một thread có các checkpoint được ghi ở `delta`. Cổng đọc ném ra `CheckpointModeMismatchError` trước khi tái tạo, nên một tiến trình chế độ full không bao giờ âm thầm trả về trạng thái rỗng. Các route trả về `409` là `GET /api/threads/{thread_id}`, `GET` và `POST /api/threads/{thread_id}/state`, và `POST /api/threads/{thread_id}/history` (tất cả đều có bài kiểm tra bao phủ); `POST /api/threads/{thread_id}/branches` và `POST .../compact` kiểm soát theo cùng cách qua đường dẫn mã. `compact` cũng dùng `409` cho một lý do khác, với detail `Context compaction is disabled.`
+
+Router threads không kiểm tra trước việc tạo phiên chạy, nên một sự không khớp ở đó thất bại bất đồng bộ: `POST .../runs` trả về một bản ghi chạy `200` sau đó chuyển thành `status: error`, `POST .../runs/stream` trả về `200 text/event-stream` rồi một khung `event: error`, và `POST .../runs/wait` trả về JSON `200` với `{"status": "error", "error": "<the mismatch text>", "__error__": {"error": "RunError", "message": "<the mismatch text>"}}`. Tuy nhiên, có một đường dẫn chạy đọc checkpoint trước khi tiếp nhận: khi luồng run-event của thread rỗng nhưng checkpoint head tồn tại, `ensure_checkpoint_history_seeded` tái tạo head đó bên trong `start_run`, nơi chỉ `ConflictError` và `UnsupportedStrategyError` được ánh xạ, nên sự không khớp thoát ra thành lỗi `500` chưa được xử lý trên `POST /api/threads/{thread_id}/runs`, `/runs/stream` và `/runs/wait`. Với mặc định `run_events.backend: memory`, một lần khởi động lại Gateway làm rỗng luồng của mọi thread hiện có, nên nhánh đó có thể xảy ra sau khi khởi động lại.
+
+Phản hồi wait vẫn là HTTP `200`. Python SDK gốc mặc định `raise_error=True` và ném ra ngoại lệ với `RunError: <mismatch text>` khi thấy `__error__`; truyền `raise_error=False` để nhận thân JSON và kiểm tra `status`, `error` và `__error__`.
+
+Trong TUI nhúng, client ném lỗi nội tiến trình trước khi graph stream: trình chạy Textual biến nó thành cặp `AssistantError` cộng với `RunEnded`, và các trình chạy headless xử lý tương tự — `--print` in một dòng `Error: ...` ngắn gọn ra stderr và thoát khác không, trong khi `--json` nối thêm một bản ghi kết thúc `{"type": "error"}` vào luồng NDJSON (chẩn đoán giữ ở stderr) và thoát khác không.
+
+**Cách sửa**: chọn một trong hai lối ra.
+
+1. Chạy tiến trình ở `delta`: đặt `database.checkpoint_channel_mode: delta` và khởi động lại mọi tiến trình dùng chung cơ sở dữ liệu. Một tiến trình delta đọc các checkpoint full cũ một cách trong suốt, nên full sang delta là hướng được hỗ trợ.
+2. Giữ tiến trình ở `full`, điều này đòi hỏi các checkpoint của thread đó phải được tái tạo và chuyển đổi trước. Văn bản lỗi nêu tên bước này, nhưng kho mã nguồn không cung cấp lệnh chuyển đổi nào, và một lần đọc chế độ full thô đối với các delta checkpoint sẽ chỉ thấy các sentinel — đừng lách nó bằng cách xóa hàng.
+
+Xem [Chế độ kênh](/docs/harness/checkpoints/modes) để biết ngữ nghĩa dấu hiệu và [Bắt đầu nhanh](/docs/harness/checkpoints/quick-start) để biết quy trình chuyển đổi.
+
+### Một phiên chạy thất bại sau khi sửa cấu hình
+
+**Triệu chứng**: sau khi chỉnh sửa `config.yaml` mà không khởi động lại, phiên chạy tiếp theo thất bại với một trong các thông báo
+
+```
+checkpoint_channel_mode is restart-required and cannot change in a running process
+checkpoint_delta.snapshot_frequency is restart-required and cannot change in a running process
+```
+
+trong bản ghi chạy, khung `error` SSE hoặc dòng log worker `Run %s failed: %s`.
+
+**Nguyên nhân**: `CheckpointModeReconfigurationError`. Tiến trình đã đóng băng chế độ và tần suất của nó lúc khởi động, và một thứ gì đó đã dựng một graph với giá trị khác — một lần hot-reload cấu hình đã phân kỳ khỏi ảnh chụp nhanh khởi động bị đóng băng. Chỉ khởi động Gateway, `make_lead_agent` và `DeerFlowClient.__init__` gọi các hàm trợ giúp đóng băng, và không có route state, history hay thread nào dựng agent — các route đó đọc các giá trị `app.state` đã đóng băng lúc khởi động — nên đây là lỗi phía chạy: không route nào trong số chúng trả về `503` cho một lần sửa cấu hình. Ánh xạ `503` cấp router tồn tại cho lớp lỗi đó nhưng không có gì trong các route threads ném ra nó.
+
+Mỗi tham số hành xử khác nhau:
+
+- `database.checkpoint_channel_mode`: không lỗi. Run worker chèn chế độ đã đóng băng vào cấu hình chạy và agent factory ưu tiên giá trị được chèn đó hơn cấu hình lúc yêu cầu, nên giá trị đã sửa bị bỏ qua cho đến khi khởi động lại — đó là [Một thay đổi cấu hình dường như không có hiệu lực](#một-thay-đổi-cấu-hình-dường-như-không-có-hiệu-lực).
+- `database.checkpoint_delta.snapshot_frequency`: phiên chạy tiếp theo thất bại, vì tần suất không có ghi đè được chèn và agent factory đóng băng nó từ cấu hình đã tải lại.
+
+**Cách sửa**: khởi động lại tiến trình để giá trị mới được đóng băng, sau đó chạy lại. Tần suất snapshot là một phần của lỗi vì nó được biên dịch vào bảng kênh của mỗi graph và cũng yêu cầu khởi động lại tương tự.
+
+### Một thay đổi cấu hình dường như không có hiệu lực
+
+**Triệu chứng**: bạn đã sửa `database.checkpoint_channel_mode` hoặc `database.checkpoint_delta.snapshot_frequency`, nhưng các thread vẫn hành xử như cũ.
+
+**Nguyên nhân**: chế độ bị đóng băng toàn cục theo tiến trình ngay lần đầu tiên một agent được dựng, từ ảnh chụp nhanh khởi động; tần suất bị đóng băng cùng với nó. Ở lần đóng băng đầu tiên, `configurable.__deerflow_checkpoint_channel_mode` do client cung cấp bị bỏ qua, và một khi đã đóng băng, bất kỳ giá trị khác biệt nào đều đóng an toàn. `DeerFlowClient` nhúng đóng băng chế độ và tần suất theo cùng một cách. Cũng lưu ý `checkpoint_delta.*` bị bỏ qua trong chế độ full.
+
+**Cách sửa**: khởi động lại mọi tiến trình dùng chung cơ sở dữ liệu checkpoint; tất cả chúng phải dùng cùng giá trị. Xác nhận việc chuyển đổi bằng cách đọc dấu hiệu của một thread (xem [Khả năng quan sát](/docs/harness/checkpoints/observability)). Chỉ có một khóa liên quan được đọc lại lúc chạy: `database.checkpoint_graph_cache.accessor_graph_max` (ở mỗi lần kiểm tra loại bỏ). `database.checkpoint_cache.*` *không bị đóng băng* — nó không thể làm hỏng thread và có thể khác nhau giữa các worker — nhưng nó cũng không thể hot-reload; xem [mục tiếp theo](#một-thay-đổi-bộ-nhớ-đệm-lịch-sử-dường-như-không-có-hiệu-lực).
+
+### Một thay đổi bộ nhớ đệm lịch sử dường như không có hiệu lực
+
+**Triệu chứng**: bạn đã đổi `database.checkpoint_cache.max_entries`, chuyển `type` sang `redis`, hoặc sửa `redis_url`, `ttl_seconds` hay `key_prefix`, và Gateway đang chạy vẫn giữ hành vi cũ — dung lượng cũ, không có lưu lượng redis, các khóa trước đó.
+
+**Nguyên nhân**: bộ nhớ đệm lịch sử không thể hot-reload. `langgraph_runtime()` dựng checkpointer một lần từ ảnh chụp nhanh `AppConfig` khởi động, và delta saver được bọc quanh bất cứ thứ gì `make_checkpoint_cache()` trả về tại thời điểm đó (`backend/app/gateway/deps.py`, `backend/packages/harness/deerflow/runtime/checkpointer/async_provider.py`), nên backend, dung lượng, kết nối, TTL và tiền tố được giữ cố định suốt vòng đời tiến trình. Toàn bộ mục `database` được đăng ký chỉ khởi động (startup-only) chính vì lý do này (`backend/packages/harness/deerflow/config/reload_boundary.py`).
+
+Đây không phải là trường hợp đóng băng-vì-tính-đúng-đắn: không có gì về bộ nhớ đệm có thể làm hỏng thread, kết quả giống hệt khi tắt nó, và các worker dùng chung một cơ sở dữ liệu checkpoint có thể chạy an toàn các thiết lập bộ nhớ đệm khác nhau. Nó chỉ đơn giản là được chụp một lần.
+
+**Cách sửa**: khởi động lại Gateway sau khi sửa mục này — và trên đường dẫn embedded hoặc TUI, khởi động lại tiến trình đó, nơi singleton checkpointer của nó cũng được tạo một lần và tái sử dụng. Chỉ `database.checkpoint_graph_cache.accessor_graph_max` áp dụng mà không cần khởi động lại, vì nó được đọc lại ở mỗi lần kiểm tra loại bỏ.
+
+### Không khớp chế độ checkpoint trên các endpoint phụ trợ
+
+**Triệu chứng**: `GET /api/threads/{thread_id}/token-usage` trả về `200` với `context_usage: null`, hoặc `/runs/wait` trả về `200` với thân lỗi, trong khi cùng thread đó trả về `409` từ các endpoint state và thread.
+
+**Nguyên nhân**: các route này không ánh xạ chốt bảo vệ chế độ checkpoint. Đường dẫn token-usage ghi log `Failed to load checkpoint for context usage on thread %s` và trả về usage rỗng; `/runs/wait` báo cáo thân lỗi của phiên chạy thay vì mã trạng thái HTTP. Các route chuẩn bị regenerate và edit-regenerate từng thất bại theo cách tương tự với `500`; nay chúng tái sử dụng trình ánh xạ `checkpoint_mode_errors` dùng chung và trả về cùng `409`/`503` như các endpoint state.
+
+**Cách sửa**: xác nhận sự không khớp chế độ trước — các endpoint thread/state trả về `409` với văn bản chế độ, và một usage null đơn lẻ chưa đủ kết luận vì việc tải cấu hình hoặc đếm token cũng có thể lỗi. Sau khi xác nhận, hãy khởi động lại tiến trình ở chế độ của thread.
+
+## Lưu trữ và tái tạo
+
+### Delta không làm thu nhỏ lưu trữ
+
+**Triệu chứng**: bạn đã chuyển sang delta (hoặc tin rằng mình đã chuyển), nhưng cơ sở dữ liệu vẫn có kích thước tương đương hoặc lớn hơn.
+
+**Nguyên nhân**: thường là một trong các nguyên nhân sau.
+
+- Tiến trình vẫn đang ở `full` — mặc định — vì khóa chưa từng được đặt, hoặc đã đặt nhưng chưa khởi động lại. `checkpoint_delta.*` không làm gì trong chế độ full, và bộ nhớ đệm lịch sử chỉ bọc saver trong chế độ delta.
+- Bạn đã so sánh nhầm bảng. Delta chuyển các payload theo từng bước vào bảng writes, nên một phép so sánh công bằng phải tính số byte payload checkpoint **cộng với** các hàng writes. Chốt bảo vệ lưu trữ khẳng định delta giữ tối đa một blob snapshot ở nơi mà full giữ ít nhất bốn blob.
+
+Một lưu ý liên quan: việc lưu giữ bỏ đi các checkpoint trung gian không được bỏ đi các checkpoint tổ tiên hoặc các writes nằm giữa checkpoint được giữ lại và `_DeltaSnapshot` gần nhất, nếu không các delta channel sẽ âm thầm tái tạo thành rỗng mà không có lỗi nào được ném ra. DeerFlow không có kích hoạt sản xuất nào cho `prune`/`aprune`, nên đây là một ràng buộc cho bất kỳ tích hợp nào, không phải lỗi đang chạy thực tế.
+
+**Cách sửa**: xác nhận chế độ từ dấu hiệu của một thread, khởi động lại nếu cần, và so sánh payload checkpoint cộng với các hàng writes. Xem [Bộ nhớ đệm lịch sử](/docs/harness/checkpoints/history-cache) và [Vận hành Checkpoint](/docs/harness/checkpoints/operations).
+
+### Tái tạo chậm đi sau khi tăng tần suất
+
+**Triệu chứng**: sau khi tăng `snapshot_frequency`, các thao tác đọc và tái tạo trạng thái chậm hơn.
+
+**Nguyên nhân**: `snapshot_frequency` (mặc định `10`) là số lần ghi theo bước giữa các snapshot đầy đủ. Cao hơn đồng nghĩa với ít snapshot hơn, nhỏ hơn nhưng đường duyệt chạy lại dài hơn để tái tạo bất kỳ checkpoint nào. Trạng thái được tái tạo giống hệt nhau ở cả hai cách; chỉ kích thước và chi phí đọc đánh đổi với nhau.
+
+**Cách sửa**: hạ `snapshot_frequency` để đổi kích thước checkpoint lấy lại tốc độ đọc. Nó yêu cầu khởi động lại, giống như chế độ. Việc tái tạo lặp lại cùng các checkpoint là thứ mà bộ nhớ đệm lịch sử hấp thụ, nên hãy kiểm tra các bộ đếm của nó nữa (bên dưới).
+
+## Lịch sử và chạy lại (replay)
+
+### Câu trả lời cũ xuất hiện trở lại sau khi regenerate
+
+**Triệu chứng**: tạo lại (regenerate) trong một thread đã phân nhánh để lại thông điệp trợ lý bị thay thế bên cạnh thông điệp mới sau khi tải lại, và lịch sử nhánh có thể bị hỏng khi các hàng khởi tạo dùng chung một run id ([#4458](https://github.com/bytedance/deer-flow/issues/4458)).
+
+**Nguyên nhân**: delta không thể fork đúng cách — bản thân thao tác fork được chấp nhận, thao tác đọc mới là thứ bị hỏng. Tiếp tục từ một checkpoint cũ hơn sẽ fork dòng dõi, và quá trình duyệt lịch sử delta thu thập **mọi** mục `pending_writes` trên mỗi tổ tiên nằm trên đường đi — nhưng một cha dùng chung cũng mang các writes của nhánh anh em đã bị bỏ rơi, nên các writes đó được chạy lại vào fork và phiên chạy bắt đầu từ một danh sách thông điệp vẫn chứa câu trả lời lẽ ra nó phải thay thế. Đã tái hiện trên Postgres, SQLite và in-memory saver; chế độ full không bị ảnh hưởng vì các checkpoint của nó mang đầy đủ giá trị kênh.
+
+**Cách sửa**: DeerFlow tuyến tính hóa thay vì fork. Nó tái tạo trạng thái của checkpoint được yêu cầu và ghi nó với ngữ nghĩa thay thế lên head hiện tại (nơi không có nhánh con nào khác), đặt lại các kênh chỉ tồn tại trên head mới hơn về mặc định schema hoặc `None`, tiêu thụ bộ chọn, rồi chạy tuyến tính. Phép tuyến tính hóa là no-op khi chế độ là full, không có checkpointer, bộ chọn đã trỏ vào head, hoặc namespace không phải gốc; nó **đóng an toàn** thay vì rơi về fork:
+
+```
+Run {run_id} could not materialize resume checkpoint {checkpoint_id}
+```
+
+Bản sửa upstream là PR [#8548](https://github.com/langchain-ai/langgraph/pull/8548) (sửa upstream [#8443](https://github.com/langchain-ai/langgraph/issues/8443); bản sao #8551), vẫn đang mở, đó là lý do phép tuyến tính hóa cục bộ được giữ lại. Xem [Tiếp tục và Khôi phục](/docs/harness/checkpoints/resume-and-rollback).
+
+### Thứ tự lịch sử khác với phiên chạy trực tiếp
+
+**Triệu chứng**: trên một nhánh tỏa song song (parallel fan-out) ghi vào một delta channel trong một super-step duy nhất, phiên chạy trực tiếp trả về các writes theo thứ tự đường dẫn nhưng `get_state` / resume chạy lại chúng theo một thứ tự khác.
+
+**Nguyên nhân**: lỗi upstream [langgraph #8382](https://github.com/langchain-ai/langgraph/issues/8382), được sửa bởi PR [#8544](https://github.com/langchain-ai/langgraph/pull/8544) trong `langgraph-checkpoint` 4.3.0. Các phiên bản bị ảnh hưởng sắp xếp các writes chạy lại delta theo `(task_id, idx)` đã băm thay vì thứ tự đường dẫn mà `apply_writes` dùng trực tiếp, làm hoán vị các writes cùng superstep trên memory, SQLite và Postgres.
+
+**Cách sửa**: sử dụng `langgraph-checkpoint>=4.3.0,<5.0`. Mức phiên bản phụ thuộc tối thiểu của DeerFlow loại trừ các phiên bản bị ảnh hưởng, và `test_parallel_superstep_replay_matches_live_write_order` khẳng định vô điều kiện rằng việc chạy lại khớp với thứ tự ghi trực tiếp.
+
+### Postgres hydrate các checkpoint cũ thành rỗng
+
+**Triệu chứng**: trên Postgres, một delta checkpoint cũ hơn tái tạo thành rỗng trong khi một checkpoint gần đây vẫn ổn.
+
+**Nguyên nhân**: lỗi upstream [langgraph #8448](https://github.com/langchain-ai/langgraph/issues/8448), được sửa bởi PR #8556 trong `langgraph-checkpoint-postgres` 3.1.3. Trong các phiên bản bị ảnh hưởng, `PostgresSaver.get_delta_channel_history` suy xuất con trỏ duyệt của nó từ một cha chưa được tải khi checkpoint đích nằm ngoài trang phân trang đầu tiên; con trỏ khi đó giữ nguyên `None`, nên các checkpoint cũ hydrate thành rỗng.
+
+**Cách sửa**: sử dụng `langgraph-checkpoint-postgres>=3.1.3,<3.2`. Mức phiên bản phụ thuộc tối thiểu của DeerFlow loại trừ các phiên bản bị ảnh hưởng, và `test_long_chain_history_survives_pagination` kiểm tra vô điều kiện mọi checkpoint đã tái tạo đối chiếu với một oracle `InMemorySaver`.
+
+## Bộ nhớ đệm
+
+### Bộ nhớ đệm `redis` bị từ chối trên đường dẫn TUI hoặc embedded
+
+**Triệu chứng**: TUI hoặc một lần chạy headless `--print` / `--json` thất bại lúc khởi tạo checkpointer với
+
+```
+database.checkpoint_cache.type 'redis' is not supported on the sync checkpointer path (TUI/embedded); use 'memory'.
+```
+
+**Nguyên nhân**: TUI và các chế độ headless dựng `DeerFlowClient(checkpointer=get_checkpointer())` — singleton checkpointer **đồng bộ** — và chỉ backend `memory` được hỗ trợ trên đường dẫn đồng bộ (dù sao nó cũng cục bộ theo tiến trình). Một cấu hình hợp lệ cho Gateway do đó có thể làm hỏng TUI.
+
+**Cách sửa**: đặt `database.checkpoint_cache.type: memory`. Các bản triển khai chỉ dùng Gateway có thể giữ `redis`, vốn là bộ nhớ đệm dùng chung của đường dẫn bất đồng bộ.
+
+### Các bộ đếm bộ nhớ đệm không bao giờ trúng
+
+**Triệu chứng**: `hits` giữ ở `0` trong khi `misses` tăng lên, hoặc `compose_hits` và `full_walks` trông sai.
+
+**Nguyên nhân**: có một số lý do hợp lệ.
+
+- Bộ nhớ đệm chỉ được cài đặt trong chế độ delta, trên đường dẫn async/Gateway. Trong chế độ full hoàn toàn không có `CachedHistorySaver`.
+- `max_entries: 0` vô hiệu hóa bộ nhớ đệm đồng nhất, và một bộ nhớ đệm bị tắt đi thẳng qua mà không tổ hợp.
+- Lớp bọc không bao giờ cache kết quả phân giải "latest checkpoint": nó phân giải đích thành một checkpoint id bất biến trước, nên một client chỉ bao giờ đọc các checkpoint mới tinh sẽ trượt theo thiết kế.
+- Độ sâu tổ hợp bị giới hạn (`_COMPOSE_MAX_DEPTH = 8`) và một chuỗi lạnh rơi về một lần duyệt bên trong; phép tổ hợp một cấp từng đo được `0` lượt trúng cache trên một lần chạy SQLite 500 bước trước khi phép tổ hợp đệ quy được thêm vào.
+- Một LRU `max_entries: 1` bị thay liên tục ở mỗi lần đọc — đúng, nhưng không có lượt trúng nào.
+- Backend redis chỉ báo cáo `hits` và `misses`; `evictions` và `entries` của nó giữ ở `0`.
+
+**Cách sửa**: xác nhận chế độ delta và `max_entries > 0` — và khởi động lại trước khi rút ra kết luận từ một thay đổi thiết lập, vì bộ nhớ đệm chỉ được đọc khi nó được dựng lúc khởi động. Sau đó đọc `compose_hits` và `full_walks` để xem phép tổ hợp (chứ không phải bộ nhớ đệm cấp cao nhất) có đang làm việc hay không. Diễn giải `hits`/`misses` cùng với hai bộ đếm đó thay vì đứng riêng lẻ. Xem [Các bộ đếm bộ nhớ đệm](/docs/harness/checkpoints/observability).
+
+## Tích hợp
+
+### `create_deerflow_agent` từ chối delta kèm checkpointer
+
+**Triệu chứng**: gọi `create_deerflow_agent(..., checkpoint_channel_mode="delta", checkpointer=...)` ném ra `ValueError`:
+
+```
+create_deerflow_agent does not support checkpoint_channel_mode='delta' with a checkpointer: persisted graphs built here bypass checkpoint mode marker injection and the fail-closed compatibility gate (see deerflow.runtime.checkpoint_mode), so a mixed-mode store would silently corrupt thread state.  Use the guarded application paths (make_lead_agent or DeerFlowClient) for delta persistence; delta without a checkpointer is ephemeral and allowed.
+```
+
+**Nguyên nhân**: một graph dựng trực tiếp theo cách này bỏ qua việc chèn dấu hiệu và cổng tương thích đóng an toàn, nên một kho lưu trữ pha trộn chế độ có thể âm thầm làm hỏng trạng thái thread. Delta **không có** checkpointer thì tạm thời và được phép.
+
+**Cách sửa**: để lưu trữ bền vững delta, hãy đi qua các đường dẫn được bảo vệ — `make_lead_agent` hoặc `DeerFlowClient`. Nếu bạn chỉ cần một delta graph tạm thời, hãy bỏ checkpointer đi.
+
+<Callout type="tip">
+  Trước khi truy đuổi một triệu chứng, hãy lấy hai thông tin: chế độ đã đóng băng của tiến trình (từ
+  `config.yaml` cộng với việc nó đã được khởi động lại chưa) và dấu hiệu của thread (từ
+  `metadata` của nó). Hầu như mọi mục trên đều được giải quyết ngay khi hai thông tin đó khớp nhau.
+</Callout>

@@ -1,0 +1,558 @@
+---
+title: Tham chiếu
+description: Mọi tên công khai trong deerflow-extension-api 0.2.4, nhóm theo chủ đề, kèm chữ ký, trường và giá trị mặc định. Đồng thời trình bày các quy tắc tương thích và lịch sử phiên bản của contract.
+---
+
+import { Callout } from "nextra/components";
+
+# Tham chiếu
+
+Trang này tài liệu hóa mọi tên trong `deerflow_extension_api.__all__` tính đến phiên bản contract **0.2.4**, cộng thêm các trường định danh `CompactionEvent` được bổ sung ở 0.2.10. Các tên khác được thêm từ 0.2.4 trở đi được liệt kê dưới mục [Lịch sử phiên bản](#version-history) nhưng chưa được mô tả trên trang này. Import bất kỳ tên nào từ gốc của gói:
+
+```python
+from deerflow_extension_api import ExtensionRegistry, MiddlewarePlacement, Placement
+```
+
+Gói này không có dependency nào và không bao giờ import DeerFlow. Các kiểu được ghi là `Any` bên dưới, như middleware hoặc router, được kiểm tra bởi host lúc chạy thay vì bởi contract.
+
+## Entry point và registry
+
+### `ExtensionInstall`
+
+```python
+ExtensionInstall = Callable[[ExtensionRegistry, Mapping[str, Any]], None]
+```
+
+Chữ ký của hàm được đặt tên bởi `use` trong bản ghi `plugins:`. Đối số thứ hai là bản sao nông của `config` trong bản ghi đó.
+
+### `extension(*, api, name=None)`
+
+Decorator gắn dấu phiên bản contract mà hàm install được viết theo (`__deerflow_api__`) và tên tùy chọn (`__deerflow_name__`). Tùy chọn; xem [Quy tắc tương thích](#compatibility-rules).
+
+```python
+@extension(api="0.2.0", name="hello")
+def install(registry: ExtensionRegistry, config: Mapping[str, Any]) -> None: ...
+```
+
+### `ExtensionRegistry`
+
+Một Protocol `runtime_checkable`: bề mặt chỉ-ghi được truyền cho `install()`. Mọi phương thức đều có cài đặt mặc định không đăng ký gì. Một host có registry cũ hơn một phương thức sẽ kế thừa mặc định đó, nên lời gọi thành công nhưng đóng góp không được đăng ký. `plugin()` là phương thức duy nhất báo cáo điều này bằng cách trả về `False`; dấu đánh dấu phiên bản và metadata gói là cách bạn ngăn chặn điều đó cho các phương thức còn lại.
+
+| Phương thức                                                | Trả về  | Đăng ký                                                                                  |
+| ---------------------------------------------------------- | ------- | ---------------------------------------------------------------------------------------- |
+| `middlewares(contributor: MiddlewareContributor)`          | `None`  | Một middleware contributor                                                               |
+| `task_lifecycle(contributor: TaskLifecycleContributor)`    | `None`  | Các hook start và stop cho lead run và subagent                                          |
+| `system_model_observer(observer: SystemModelCallObserver)` | `None`  | Một observer các lệnh gọi mô hình do DeerFlow sở hữu                                     |
+| `agent_assembly_observer(observer: AgentAssemblyObserver)` | `None`  | Một observer các agent được lắp ráp                                                      |
+| `context_compaction_observer(observer: ContextCompactionObserver)` | `None` | Một observer quá trình tóm tắt                                                    |
+| `service(service: ExtensionService)`                       | `None`  | Một dịch vụ có vòng đời ngang Gateway                                                    |
+| `routers(routers: Sequence[Any])`                          | `None`  | Các FastAPI router, được xây dựng trong lúc `install()`                                  |
+| `plugin(contribution: PluginContribution)`                 | `bool`  | Một plugin full-stack. `True` khi được chấp nhận, `False` trên host không hỗ trợ plugin. Thử nghiệm |
+
+## Middleware
+
+### `MiddlewareContributor`
+
+```python
+class MiddlewareContributor(Protocol):
+    def contribute_middlewares(
+        self, app_store: ExtensionData, ctx: AgentBuildContext
+    ) -> Sequence[MiddlewarePlacement]: ...
+```
+
+Được gọi ở mỗi lần lắp ráp agent. Mặc định trả về `()`.
+
+### `MiddlewarePlacement`
+
+Frozen dataclass.
+
+| Trường       | Kiểu                                        | Mặc định          |
+| ------------ | ------------------------------------------- | ----------------- |
+| `middleware` | `Any` (phải là LangChain `AgentMiddleware`) | bắt buộc          |
+| `placement`  | `Placement`                                 | bắt buộc          |
+| `scope`      | `AgentScope`                                | `AgentScope.BOTH` |
+| `order`      | `int`                                       | `0`               |
+
+### `Placement`
+
+`StrEnum`: `MODEL_LOGICAL = "model_logical"`, `MODEL_PHYSICAL = "model_physical"`, `TOOL_VISIBLE = "tool_visible"`, `TOOL_RAW = "tool_raw"`, `STANDARD = "standard"`. Cam kết mà từng giá trị đưa ra nằm trong [Đóng góp Middleware](/docs/harness/extensions/middleware).
+
+### `AgentScope`
+
+`Flag`: `LEAD`, `SUBAGENT`, `BOTH = LEAD | SUBAGENT`.
+
+### `AgentBuildContext`
+
+Frozen dataclass được truyền vào `contribute_middlewares()`.
+
+| Trường       | Kiểu                 | Mặc định               |
+| ------------ | -------------------- | ---------------------- |
+| `scope`      | `AgentScope`         | bắt buộc               |
+| `agent_name` | `str \| None`        | `None`                 |
+| `model_name` | `str \| None`        | `None`                 |
+| `policy`     | `HostPolicySnapshot` | `HostPolicySnapshot()` |
+
+### `HostPolicySnapshot`
+
+Frozen dataclass: các giới hạn mà host thực thi, được chiếu để extension không phụ thuộc vào kiểu cấu hình của DeerFlow. Mọi trường đều có mặc định.
+
+| Trường                  | Kiểu            | Mặc định |
+| ----------------------- | --------------- | -------- |
+| `token_budget_enabled`  | `bool`          | `False`  |
+| `max_input_tokens`      | `int \| None`   | `None`   |
+| `max_output_tokens`     | `int \| None`   | `None`   |
+| `max_total_tokens`      | `int \| None`   | `None`   |
+| `budget_warn_fraction`  | `float \| None` | `None`   |
+| `budget_hard_fraction`  | `float \| None` | `None`   |
+| `max_subagents_per_run` | `int \| None`   | `None`   |
+
+## Trạng thái (State)
+
+### `ExtensionData`
+
+Kho lưu trữ định kiểu, an toàn luồng gắn với một phạm vi của host (app, hoặc một task). Đánh khóa theo kiểu Python, nên hai extension không thể xung đột.
+
+| Thành phần                                             | Mô tả                                                                              |
+| ------------------------------------------------------ | ---------------------------------------------------------------------------------- |
+| `ExtensionData(scope_id: str)`                         | Hàm tạo. Host tạo các kho; chỉ tự tạo khi viết test                                |
+| `scope_id: str`                                        | Định danh phía host của phạm vi                                                    |
+| `get(typ: type[T]) -> T \| None`                       | Thực thể đã lưu của `typ`, hoặc `None`                                             |
+| `get_or_init(typ: type[T], init: Callable[[], T]) -> T` | Thực thể đã lưu, được tạo bởi `init()` khi vắng mặt. `init` chạy dưới khóa của kho |
+| `set(value: T) -> None`                                | Lưu `value` dưới `type(value)`, thay thế mọi giá trị trước đó                      |
+| `remove(typ: type[T]) -> T \| None`                    | Xóa và trả về thực thể đã lưu                                                      |
+
+### `task_store_from_runtime(runtime: object) -> ExtensionData | None`
+
+Trả về kho lưu trữ phạm vi task từ một LangGraph runtime (`request.runtime` trong wrap hook, đối số `runtime` của lifecycle hook), hoặc `None` khi không có task đang chạy.
+
+### `EXTENSION_TASK_STORE_KEY`
+
+`"__deerflow_extension_task_store"`. Khóa ngữ cảnh runtime do host sở hữu đứng sau `task_store_from_runtime()`. Chỉ đọc nó qua helper đó và không bao giờ ghi vào nó.
+
+## Vòng đời tác vụ
+
+### `TaskLifecycleContributor`
+
+```python
+class TaskLifecycleContributor(Protocol):
+    async def on_task_start(self, app_store: ExtensionData, task_store: ExtensionData, info: TaskInfo) -> None: ...
+    async def on_task_stop(
+        self, app_store: ExtensionData, task_store: ExtensionData, info: TaskInfo, outcome: TaskOutcome
+    ) -> None: ...
+```
+
+### `TaskInfo`
+
+Frozen dataclass. Host cũng lưu nó trong mọi task store mà nó cấp phát (với subagent, chỉ khi có run cha), nên `task_store.get(TaskInfo)` định danh được task từ bất kỳ hook nào nhận kho đó.
+
+| Trường           | Kiểu                          | Mặc định       |
+| ---------------- | ----------------------------- | -------------- |
+| `task_id`        | `str`                         | bắt buộc       |
+| `run_id`         | `str`                         | bắt buộc       |
+| `thread_id`      | `str`                         | bắt buộc       |
+| `kind`           | `Literal["lead", "subagent"]` | bắt buộc       |
+| `parent_task_id` | `str \| None`                 | `None`         |
+| `agent_name`     | `str \| None`                 | `None`         |
+| `resumed`        | `bool`                        | `False`        |
+| `metadata`       | `Mapping[str, Any]`           | rỗng, chỉ-đọc  |
+| `stop`           | `TaskStopDetail \| None`      | `None`         |
+
+### `TaskStopDetail`
+
+Frozen dataclass, được đặt trên `TaskInfo` truyền vào `on_task_stop`.
+
+| Trường         | Kiểu                        | Mặc định |
+| -------------- | --------------------------- | -------- |
+| `status`       | `str`                       | bắt buộc |
+| `error`        | `str \| None`               | `None`   |
+| `goal_verdict` | `Mapping[str, Any] \| None` | `None`   |
+| `persisted`    | `bool`                      | `True`   |
+
+### `ReadOnlyDict`
+
+Kiểu của `TaskInfo.metadata` và `TaskStopDetail.goal_verdict`: một lớp con của `dict` từ chối gán và xóa phần tử. Các mapping lồng nhau cũng là `ReadOnlyDict` và danh sách trở thành tuple. `dataclasses.asdict()`, `copy.deepcopy()`, pickling và `json.dumps()` hoạt động; `dict(value)` trả về bản sao có thể chỉnh sửa.
+
+### `TaskOutcome`
+
+`StrEnum`: `COMPLETED = "completed"`, `ABORTED = "aborted"`, `FAILED = "failed"`.
+
+## Các lệnh gọi mô hình hệ thống
+
+### `SystemModelCallObserver`
+
+```python
+class SystemModelCallObserver(Protocol):
+    async def on_system_model_call(
+        self,
+        app_store: ExtensionData,
+        task_store: ExtensionData,
+        kind: SystemOperationKind,
+        request: SystemModelRequest,
+        result: SystemModelResult,
+    ) -> None: ...
+```
+
+### `SystemOperationKind`
+
+`StrEnum`: `GOAL = "goal"`, `MEMORY = "memory"`, `TITLE = "title"`, `SUMMARIZATION = "summarization"`.
+
+### `SystemModelRequest`
+
+Frozen dataclass, bản chụp chỉ-đọc được lấy trước lệnh gọi.
+
+| Trường          | Kiểu                          | Mặc định |
+| --------------- | ----------------------------- | -------- |
+| `messages`      | `Sequence[Any]`               | `()`     |
+| `model_name`    | `str \| None`                 | `None`   |
+| `invoke_config` | `Mapping[str, Any] \| None`   | `None`   |
+
+`messages` được chuẩn hóa thành tuple khi khởi tạo. Một chuỗi prompt đơn lẻ trở thành tuple một phần tử thay vì chuỗi các ký tự.
+
+### `SystemModelResult`
+
+Frozen dataclass: `response: Any | None = None`, `error: BaseException | None = None`, `duration_ms: float | None = None`.
+
+## Lắp ráp Agent
+
+### `AgentAssemblyObserver`
+
+```python
+class AgentAssemblyObserver(Protocol):
+    def on_agent_assembled(self, app_store: ExtensionData, descriptor: AgentAssemblyDescriptor) -> None: ...
+```
+
+Đồng bộ, được gọi ở cuối quá trình xây dựng agent. Phải nhẹ và không được ném lỗi.
+
+### `AgentAssemblyDescriptor`
+
+Frozen dataclass.
+
+| Trường                | Kiểu                               | Mặc định |
+| --------------------- | ---------------------------------- | -------- |
+| `namespace`           | `str`                              | bắt buộc |
+| `agent_name`          | `str`                              | bắt buộc |
+| `requested_model`     | `str \| None`                      | bắt buộc |
+| `effective_model`     | `str`                              | bắt buộc |
+| `model_parameters`    | `dict[str, Any]`                   | bắt buộc |
+| `thinking_enabled`    | `bool`                             | bắt buộc |
+| `reasoning_effort`    | `Any`                              | bắt buộc |
+| `base_prompt_hash`    | `str`                              | bắt buộc |
+| `tools`               | `tuple[ToolDescriptor, ...]`       | bắt buộc |
+| `middlewares`         | `tuple[MiddlewareDescriptor, ...]` | bắt buộc |
+| `deferred_tool_names` | `tuple[str, ...]`                  | bắt buộc |
+| `enabled_skills`      | `tuple[str, ...]`                  | bắt buộc |
+| `effective_policies`  | `dict[str, Any]`                   | bắt buộc |
+| `build`               | `dict[str, Any]`                   | `{}`     |
+
+`fingerprint: str` (thuộc tính cached) là `canonical_hash` của mọi thứ làm thay đổi hành vi. Tool, tên tool trì hoãn và skill được sắp xếp; thứ tự middleware được giữ nguyên vì nó quyết định cái nào bọc cái nào. `build` và `requested_model` bị loại trừ, nên việc triển khai lại cùng cấu hình vẫn giữ cùng fingerprint.
+
+### `ToolDescriptor`
+
+Frozen dataclass: `name: str`, `description_hash: str`, `schema_hash: str`, `source: str`, `mcp_server: str | None = None`, `mcp_transport: str | None = None`.
+
+### `MiddlewareDescriptor`
+
+Frozen dataclass: `name: str`, `module: str`, `policy_parameters: dict[str, Any] = {}`, `extension: str | None = None`. `extension` nêu tên extension đóng góp; giá trị là `None` cho middleware của host.
+
+## Nén ngữ cảnh
+
+### `ContextCompactionObserver`
+
+```python
+class ContextCompactionObserver(Protocol):
+    async def on_context_compacted(
+        self, app_store: ExtensionData, task_store: ExtensionData, event: CompactionEvent
+    ) -> None: ...
+```
+
+### `CompactionEvent`
+
+Frozen dataclass, được chụp khi cả hai phía của phép biến đổi vẫn còn tồn tại.
+
+| Trường                    | Kiểu                 |
+| ------------------------- | -------------------- |
+| `transform_kind`          | `str`                |
+| `transform_version`       | `str`                |
+| `source_content_hashes`   | `tuple[str, ...]`    |
+| `output_content_hash`     | `str`                |
+| `compacted_message_count` | `int`                |
+| `kept_message_count`      | `int`                |
+| `task_id`                 | `str \| None = None` |
+| `run_id`                  | `str \| None = None` |
+| `thread_id`               | `str \| None = None` |
+
+Ba ID lấy từ `TaskInfo` trong task store mà observer nhận được. Chúng là `None` khi không có danh tính task: một lệnh `/compact` thủ công, hoặc một subagent không có run cha. Các mã băm là `canonical_hash(message.content)` của nội dung truyền trực tiếp, không bao giờ là bản sao đã chuyển thành chuỗi. Để đối chiếu một tin nhắn với sự kiện, hãy băm `content` của nó theo cách tương tự.
+
+## Dịch vụ
+
+### `ExtensionService`
+
+```python
+class ExtensionService(Protocol):
+    async def start(self, deps: ExtensionRuntimeDeps) -> None: ...
+    async def stop(self) -> None: ...
+```
+
+### `ExtensionRuntimeDeps`
+
+Frozen dataclass được truyền vào `start()`.
+
+| Trường                | Kiểu                        | Mặc định               |
+| --------------------- | --------------------------- | ---------------------- |
+| `app_store`           | `ExtensionData \| None`     | `None`                 |
+| `policy`              | `HostPolicySnapshot`        | `HostPolicySnapshot()` |
+| `session_factory`     | `Any \| None`               | `None`                 |
+| `run_evidence_reader` | `RunEvidenceReader \| None` | `None`                 |
+
+`run_evidence_reader` là `None` trên host không cung cấp nó.
+
+## Bằng chứng Run
+
+### `RunEvidenceReader`
+
+Một Protocol chỉ-đọc. Các phương thức mặc định của nó ném `NotImplementedError`.
+
+| Phương thức                                                                                      | Trả về                  |
+| ------------------------------------------------------------------------------------------------ | ----------------------- |
+| `async list_changed_runs(*, cursor: str \| None, limit: int)`                                    | `RunPage`               |
+| `async list_run_events(*, thread_id: str, run_id: str, after_seq: int \| None, limit: int)`      | `RunEventPage`          |
+| `async get_run_status(*, thread_id: str, run_id: str)`                                           | `RunStatusView \| None` |
+
+Cài đặt của Gateway chấp nhận `limit` từ 1 đến 2000 và `after_seq` không âm, ném `ValueError` nếu khác. Việc xóa không tạo tombstone: `get_run_status()` trả về `None` nghĩa là run vắng mặt hoặc không nhìn thấy được. Xem [Bằng chứng Run](/docs/harness/extensions/run-evidence).
+
+### `RunStatusView`
+
+Frozen dataclass: `thread_id`, `run_id`, `status`, `created_at`, `updated_at` (tất cả `str = ""`), `error: str | None = None`, `stop_reason: str | None = None`.
+
+### `RunEventView`
+
+Frozen dataclass: `thread_id: str = ""`, `run_id: str = ""`, `seq: int = 0` (tăng dần đều trong một thread), `event_type: str = ""`, `category: str = ""`, `content: Any = None`, `metadata: dict[str, Any] = {}`, `created_at: str = ""`. Content và metadata là các bản sao tách rời. Content được trả về nguyên trạng; metadata chỉ bị xóa khóa `auth_token` cũ, không che giấu gì thêm.
+
+### `RunPage` / `RunEventPage`
+
+Frozen dataclass. `RunPage`: `items: tuple[RunStatusView, ...] = ()`, `next_cursor: str | None = None`, `has_more: bool = False`. `RunEventPage`: `items: tuple[RunEventView, ...] = ()`, `next_after_seq: int | None = None`, `has_more: bool = False`.
+
+### `resolve_run_evidence_reader(request: object) -> RunEvidenceReader | None`
+
+Trả về một reader gắn với caller đã xác thực của một route đóng góp. Hãy dùng nó trong các route cho người dùng thay cho `ExtensionRuntimeDeps.run_evidence_reader` toàn cục, vốn thấy run của mọi người dùng. `request` sử dụng duck-typing. Trả về `None` trên host không có bằng chứng theo phạm vi request. Gateway ném `PermissionError("run evidence requires an authenticated user with runs:read")` khi caller chưa xác thực hoặc thiếu quyền `runs:read`; nó không bao giờ mở rộng tầm nhìn toàn cục cho admin hoặc caller nội bộ. Mọi lỗi resolver khác đều lan truyền.
+
+### `require_run_evidence_reader(request: object) -> RunEvidenceReader`
+
+Giống `resolve_run_evidence_reader()`, nhưng ném `NotImplementedError("request-scoped run evidence is unavailable")` thay vì trả về `None`. Ánh xạ `NotImplementedError` sang HTTP 503 và `PermissionError` sang 403. Nó không bao giờ lùi về dùng reader toàn cục.
+
+### `RUN_EVIDENCE_READER_RESOLVER_KEY`
+
+`"deerflow_extension_run_evidence_reader_resolver"`. Thuộc tính trên `app.state` mà host cài đặt resolver theo phạm vi request của mình dưới đó. Do host sở hữu.
+
+### `InvalidRunEvidenceCursor`
+
+Lớp con của `ValueError`, được ném cho con trỏ sai định dạng hoặc không được hỗ trợ, hoặc con trỏ từ một phạm vi khác.
+
+## Danh tính (Identity)
+
+### `ExtensionPrincipal`
+
+Frozen dataclass: `user_id: str`, `is_admin: bool = False`, `is_internal: bool = False`, `roles: tuple[str, ...] = ()`.
+
+### `resolve_principal(request: object) -> ExtensionPrincipal | None`
+
+Caller đã xác thực của một route đóng góp, hoặc `None` khi không thể xác định. `request` sử dụng duck-typing, nên một Starlette `Request` hoạt động mà contract không cần phụ thuộc vào Starlette.
+
+### `require_admin(request: object) -> ExtensionPrincipal`
+
+Trả về principal nếu là quản trị viên, ngược lại ném `PermissionError("this endpoint requires an administrator account")`. Nó fail closed khi không thể xác định danh tính.
+
+### `EXTENSION_PRINCIPAL_RESOLVER_KEY`
+
+`"deerflow_extension_principal_resolver"`. Thuộc tính trên `app.state` mà host cài đặt resolver của mình dưới đó. Do host sở hữu.
+
+### `require_plugin_management(request: object, namespace: str, *, scope: Literal["read", "write"] = "read") -> ExtensionPrincipal`
+
+Trả về caller khi nó giữ **scope** `plugin_management` cho một plugin *namespace* đã cài; ngược lại ném `PermissionError`. Dùng nó trong một route quản lý đóng góp trước khi đọc (`scope="read"`) hoặc thay đổi (`scope="write"`) kho chính sách riêng của doanh nghiệp. Host hỏi authorization provider đã cấu hình với danh tính tin cậy của caller, nên đọc và ghi là hai quyết định tách biệt và không cái nào được suy ra từ quyền truy cập trang hay quyền cấp tool.
+
+Nó fail closed: một namespace không rõ, caller ẩn danh, host resolver bị thiếu hoặc lỗi, và quyết định không cho phép đều ném `PermissionError`. Một host đang chạy trên một cấu hình mà không còn đọc được cấu hình đó nữa sẽ tuân theo chính sách lỗi đã cấu hình — bị từ chối dưới mặc định `fail_closed: true`. Một host có `authorization.enabled: false`, hoặc không có cấu hình nào cả, sẽ trả lời "allow", nên helper trở thành no-op và không bắt đầu từ chối các route; một doanh nghiệp cần mức sàn vô điều kiện vẫn tiếp tục gọi thêm `require_admin`. Một `scope` khác `"read"`/`"write"`, hoặc namespace nằm ngoài `[a-z][a-z0-9_.-]{0,95}`, sẽ ném `ValueError` trước khi có bất kỳ quyết định nào.
+
+Dạng này là đồng bộ. Gọi nó từ một FastAPI endpoint `def` (chạy trong thread pool), không gọi từ async endpoint.
+
+### `arequire_plugin_management(request: object, namespace: str, *, scope: Literal["read", "write"] = "read") -> ExtensionPrincipal`
+
+Dạng async của `require_plugin_management`, cho các endpoint `async def`. Nó await async resolver của host và không bao giờ lùi về resolver đồng bộ, nên thao tác đọc cấu hình của host luôn nằm ngoài event loop.
+
+### `EXTENSION_PLUGIN_AUTHZ_RESOLVER_KEY`
+
+`"deerflow_extension_plugin_authz_resolver"`. Thuộc tính trên `app.state` mà host cài đặt resolver `plugin_management` đồng bộ dưới đó, trả lời `(request, namespace, scope) -> bool | None`. Do host sở hữu.
+
+### `EXTENSION_PLUGIN_AUTHZ_RESOLVER_ASYNC_KEY`
+
+`"deerflow_extension_plugin_authz_resolver_async"`. Bản async tương ứng, trả lời `async (request, namespace, scope) -> bool | None`. Do host sở hữu.
+
+## Nguồn gốc tin nhắn (Message provenance)
+
+Middleware chèn tin nhắn sẽ đóng dấu chúng, để observer phân biệt được tin nhắn được chèn với tin nhắn của chính người dùng mà không cần khớp theo câu chữ.
+
+| Hằng số                          | Giá trị                         |
+| -------------------------------- | ------------------------------- |
+| `MESSAGE_CONTENT_KIND_KEY`       | `"deerflow_content_kind"`       |
+| `MESSAGE_PRODUCER_KIND_KEY`      | `"deerflow_producer_kind"`      |
+| `MESSAGE_PRODUCER_ENTITY_ID_KEY` | `"deerflow_producer_entity_id"` |
+| `PROVENANCE_KEYS`                | `frozenset` gồm ba khóa trên. Host coi chúng là thuộc sở hữu server và tước bỏ các giá trị do caller cung cấp khỏi đầu vào không tin cậy |
+
+### `ContentKind`
+
+`StrEnum`: `MIDDLEWARE_INJECTION = "middleware_injection"`, `MEMORY = "memory"`, `DURABLE_CONTEXT = "durable_context"`, `SKILL_BODY = "skill_body"`, `IMAGE_PAYLOAD = "image_payload"`. Giá trị đóng dấu là chuỗi thuần, nên một loại mới do host mới hơn thêm vào sẽ đến dưới dạng chuỗi không nhận diện được thay vì lỗi.
+
+### `MessageProvenance`
+
+Frozen dataclass: `content_kind: str`, `producer_kind: str`, `producer_entity_id: str | None = None`.
+
+### `provenance_kwargs(content_kind, producer_kind, *, producer_entity_id=None) -> dict[str, str]`
+
+Đoạn `additional_kwargs` để gộp vào tin nhắn bạn tạo ra. `producer_entity_id` bị lược bỏ khi là `None`.
+
+### `read_provenance(message: object) -> MessageProvenance | None`
+
+Đọc dấu từ `message.additional_kwargs`. Trả về `None` khi một trong hai khóa bắt buộc bị thiếu hoặc không phải chuỗi.
+
+## Chính sách phát hành và băm
+
+### `ReleasePolicyProvider`
+
+```python
+@runtime_checkable
+class ReleasePolicyProvider(Protocol):
+    def release_policy_parameters(self) -> dict[str, object]: ...
+```
+
+Triển khai trên một middleware để khai báo các tham số ảnh hưởng hành vi của nó. Chúng xuất hiện trong `MiddlewareDescriptor.policy_parameters` và trong fingerprint lắp ráp. Giá trị phải tuần tự hóa được sang JSON; hãy băm văn bản dài thay vì nhúng trực tiếp.
+
+### `collect_release_policies(middlewares: Sequence[object]) -> dict[str, dict[str, object]]`
+
+Thu thập các khai báo từ một stack, đánh khóa theo tên lớp (`Name`, `Name#2`, ... cho các lần lặp), mở bỏ các wrapper cô lập. Khai báo ném lỗi được ghi nhận là `{"error": "<ExceptionType>"}`, và khai báo trả về không phải mapping là `{"error": "NonMappingDeclaration"}`.
+
+### `canonical_json(value: object) -> str`
+
+JSON tất định: khóa được sắp xếp, dấu phân tách `(",", ":")`, `ensure_ascii=False`. Ném `TypeError` cho giá trị không tuần tự hóa được sang JSON.
+
+### `canonical_hash(value: object) -> str`
+
+Mã băm hex SHA-256 của `canonical_json(value)` mã hóa UTF-8.
+
+## Plugin Full-Stack (thử nghiệm)
+
+<Callout type="warning">
+  Contract của plugin đang ở trạng thái thử nghiệm trong 0.2.4. Luôn kiểm tra
+  giá trị trả về của `registry.plugin(...)`. Xem [Plugin Full-Stack](/docs/harness/extensions/plugins).
+</Callout>
+
+### `PluginContribution`
+
+Frozen dataclass.
+
+| Trường        | Kiểu                                     | Mặc định |
+| ------------- | ---------------------------------------- | -------- |
+| `namespace`   | `str`                                    | bắt buộc |
+| `title`       | `str`                                    | bắt buộc |
+| `description` | `str`                                    | `""`     |
+| `enabled`     | `bool`                                   | `False`  |
+| `fields`      | `tuple[SettingsField, ...]`              | `()`     |
+| `frontend`    | `BrowserModule \| BrowserAssets \| None` | `None`   |
+| `backend`     | `tuple[BackendAction, ...]`              | `()`     |
+| `api_version` | `int`                                    | `1`      |
+| `tools`       | `tuple[ModelTool, ...]`                  | `()`     |
+
+Host chỉ chấp nhận `api_version == 1` và yêu cầu ít nhất một trong `frontend`, `backend`, hoặc `tools`. Namespace phải là duy nhất.
+
+### `BrowserModule`
+
+Frozen dataclass: `module: str`, `code: str` (một ES module độc lập, khác rỗng và tối đa 512 KiB), `public_fields: tuple[str, ...] = ()`. Khám phá gắn nhãn cơ chế truyền tải này là `inline-v1`. Dùng `BrowserAssets` khi module cần import tương đối, stylesheet hoặc hình ảnh.
+
+### `BrowserAssets`
+
+Frozen dataclass khai báo một manifest và các tệp tĩnh bên trong gói đã cài. Khám phá gắn nhãn cơ chế truyền tải này là `assets-v1`.
+
+| Trường          | Kiểu              | Mặc định             |
+| --------------- | ----------------- | -------------------- |
+| `module`        | `str`             | bắt buộc             |
+| `root`          | `str \| Path`     | bắt buộc             |
+| `manifest`      | `str`             | `"ui_manifest.json"` |
+| `public_fields` | `tuple[str, ...]` | `()`                 |
+
+`root` thường là `Path(__file__).parent`. Manifest, tương đối so với `root`, phải là JSON object với chính xác các khóa `schema_version` (số nguyên `1`), `entry`, và `files`:
+
+```json
+{
+  "schema_version": 1,
+  "entry": "static/dist/index.mjs",
+  "files": ["static/dist/index.mjs", "static/dist/styles.css"]
+}
+```
+
+`files` liệt kê 1 đến 256 đường dẫn duy nhất và `entry` phải là một trong số đó, kết thúc bằng `.js` hoặc `.mjs`. Đường dẫn dùng chữ cái ASCII, chữ số, `_`, `-`, và `.`, phân tách bởi `/`, và mỗi đoạn phải bắt đầu bằng chữ cái, chữ số, `_` hoặc `-`. Root không được là symlink, và không đường dẫn liệt kê nào được đi qua symlink. Giới hạn: 64 KiB cho manifest, 4 MiB mỗi tệp, 16 MiB tổng cộng. Kiểu tệp chấp nhận: `.js`, `.mjs`, `.css`, `.json`, `.map`, `.wasm`, `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.svg`, `.ico`, `.woff`, `.woff2`, `.ttf`, `.otf`.
+
+`registry.plugin()` kiểm tra manifest và đọc mọi tệp liệt kê vào một snapshot trong bộ nhớ. Lỗi kiểm tra sẽ ném từ `registry.plugin()`, làm `install()` thất bại. Revision của snapshot là SHA-256 trên manifest, các đường dẫn và nội dung tệp, và Gateway phục vụ các tệp từ snapshot đó tại `GET /api/plugins/{namespace}/assets/{revision}/{path}`. Mọi người dùng đã xác thực đều có thể tải các tệp liệt kê, kể cả source map, ngay cả khi plugin đang tắt, nên đừng bao giờ liệt kê bí mật.
+
+### `BackendAction`
+
+Frozen dataclass: `name: str`, `handler: Callable[[Mapping[str, Any], ActionContext], Awaitable[Any]]`. Tên phải duy nhất và handler phải là async.
+
+### `ModelTool`
+
+Frozen dataclass: `name: str`, `description: str`, `input_schema: Mapping[str, Any]` (object schema nội tuyến), `handler: Callable[[Mapping[str, Any], ToolContext], Awaitable[Any]]`, `group: str = "extensions"`.
+
+### `ActionContext` / `ToolContext`
+
+Frozen dataclass. `ActionContext`: `principal: ExtensionPrincipal`, `settings: Mapping[str, bool | int | str]`. `ToolContext` mở rộng nó với `thread_id: str | None`.
+
+### `SettingsField`
+
+Frozen dataclass mô tả một thiết lập triển khai không chứa bí mật.
+
+| Trường        | Kiểu                                      | Mặc định |
+| ------------- | ----------------------------------------- | -------- |
+| `key`         | `str`                                     | bắt buộc |
+| `title`       | `str`                                     | bắt buộc |
+| `kind`        | `Literal["boolean", "integer", "string"]` | bắt buộc |
+| `default`     | `bool \| int \| str`                      | bắt buộc |
+| `description` | `str`                                     | `""`     |
+| `minimum`     | `int \| None`                             | `None`   |
+| `maximum`     | `int \| None`                             | `None`   |
+| `max_length`  | `int`                                     | `256`    |
+
+## Hằng số phiên bản
+
+### `API_VERSION`
+
+Phiên bản contract của host dưới dạng chuỗi số phân cách bởi dấu chấm, chẳng hạn `"0.2.10"`. Luôn bằng phiên bản gói trong `backend/packages/extension-api/pyproject.toml`.
+
+## Quy tắc tương thích
+
+- **Tăng trưởng bổ sung (Additive growth).** Mọi phương thức Protocol đều có cài đặt mặc định và mọi trường dataclass tùy chọn đều có giá trị mặc định. Một bản phát hành contract bổ sung phương thức hoặc trường mới không làm hỏng các extension xây dựng trên bản cũ hơn.
+- **Trước 1.0**, bản phát hành minor có thể phá vỡ tương thích và bản patch chỉ bổ sung. **Từ 1.0 trở đi**, thay đổi phá vỡ tương thích tăng số major.
+- **Kiểm tra `@extension(api=...)`.** Khi hàm install mang dấu đánh dấu, host từ chối nó trừ khi:
+  - trước 1.0: cùng major và minor, và phiên bản host tối thiểu bằng phiên bản đã khai báo (host `0.2.4` chấp nhận từ `0.2.0` đến `0.2.4`, và từ chối `0.2.5`, `0.1.x`, và `0.3.x`);
+  - từ 1.0: cùng major, và phiên bản host tối thiểu bằng phiên bản đã khai báo.
+
+  Dấu đánh dấu không phải chuỗi số phân cách bởi dấu chấm sẽ bị từ chối. Hàm install không có dấu đánh dấu sẽ không bị kiểm tra.
+- **Metadata gói** là cơ chế chính: khai báo `deerflow-extension-api>=0.2,<0.3` để trình phân giải từ chối host không khớp trước khi bất kỳ thứ gì được nạp. Dấu đánh dấu bao phủ các lần cài đặt bỏ qua bước phân giải.
+- **Tự khai báo các framework.** Contract không phụ thuộc gì cả. Một extension import LangChain, LangGraph hoặc FastAPI phải tự khai báo chúng.
+
+## Lịch sử phiên bản
+
+| Phiên bản | PR | Bổ sung |
+| --------- | -- | ------- |
+| 0.1.0 | [#4636](https://github.com/bytedance/deer-flow/pull/4636) | Nền tảng: `install()` và `@extension`, `ExtensionRegistry.middlewares`, `MiddlewareContributor`, `MiddlewarePlacement`, `Placement`, `AgentScope`, `AgentBuildContext`, `HostPolicySnapshot`, `ExtensionData`, `task_store_from_runtime`, `EXTENSION_TASK_STORE_KEY`, `API_VERSION` |
+| 0.1.1 | [#4684](https://github.com/bytedance/deer-flow/pull/4684) | Đăng ký `task_lifecycle` và `system_model_observer` với `TaskLifecycleContributor`, `TaskInfo`, `TaskOutcome`, `SystemModelCallObserver`, `SystemModelRequest`, `SystemModelResult`, `SystemOperationKind` |
+| 0.1.2 | [#4780](https://github.com/bytedance/deer-flow/pull/4780) | Đăng ký `service` và `routers` với `ExtensionService` và `ExtensionRuntimeDeps`; trình quản lý packaged-extension |
+| 0.2.0 | [#4863](https://github.com/bytedance/deer-flow/pull/4863) | `agent_assembly_observer` và `context_compaction_observer` với `AgentAssemblyDescriptor`, `ToolDescriptor`, `MiddlewareDescriptor`, `CompactionEvent`; nguồn gốc tin nhắn; chính sách phát hành và băm chuẩn; `ExtensionPrincipal`, `resolve_principal`, `require_admin` |
+| 0.2.1 | [#5405](https://github.com/bytedance/deer-flow/pull/5405) | `ExtensionRuntimeDeps.run_evidence_reader` với `RunEvidenceReader`, `RunPage`, `RunEventPage`, `RunStatusView`, `RunEventView`, `InvalidRunEvidenceCursor` |
+| 0.2.2 | [#5647](https://github.com/bytedance/deer-flow/pull/5647) | `registry.plugin()` thử nghiệm với `PluginContribution`, `BrowserModule`, `BackendAction`, `ModelTool`, `ActionContext`, `ToolContext`, `SettingsField` |
+| 0.2.3 | [#5727](https://github.com/bytedance/deer-flow/pull/5727), [#5685](https://github.com/bytedance/deer-flow/pull/5685) | Bằng chứng run theo phạm vi request: `resolve_run_evidence_reader`, `require_run_evidence_reader`, `RUN_EVIDENCE_READER_RESOLVER_KEY` (#5727). Tài nguyên trình duyệt đóng gói: `BrowserAssets`, và `PluginContribution.frontend` cũng chấp nhận nó (#5685) |
+| 0.2.4 | [#5842](https://github.com/bytedance/deer-flow/pull/5842) | Phân quyền tài nguyên plugin: `require_plugin_management`, `arequire_plugin_management`, `EXTENSION_PLUGIN_AUTHZ_RESOLVER_KEY`, `EXTENSION_PLUGIN_AUTHZ_RESOLVER_ASYNC_KEY` |
+| 0.2.5 | [#5796](https://github.com/bytedance/deer-flow/pull/5796), [#6190](https://github.com/bytedance/deer-flow/pull/6190) | Lệnh gọi mô hình host có giới hạn: `ExtensionRuntimeDeps.model_invoker` với `ModelInvoker`, `ModelMessage`, `ModelInvocationRequest`, `ModelInvocationResult`, `ModelUsage`, và các lỗi `ModelInvocationError`, `ModelInvocationUnavailable`, `ModelInvocationUnauthorized`, `ModelInvocationFailed`, `ModelOutputValidationError` (#5796). Điều khiển Agent run gắn với host: `AgentRuns`, `AgentRun`, `AgentRunError`, `resolve_agent_runs`, `require_agent_runs`, `AGENT_RUNS_RESOLVER_KEY`, `AGENT_RUNS_CONTEXT_KEY`, `ActionContext.agent_runs` (#6190) |
+| 0.2.6 | [#6861](https://github.com/bytedance/deer-flow/pull/6861) | `PluginToolResult` và `ModelTool.response_format`, để một plugin tool có thể trả về JSON artifact cùng với văn bản |
+| 0.2.7 | [#6904](https://github.com/bytedance/deer-flow/pull/6904) | `ExtensionRegistry.knowledge_provider()` cho các nhà cung cấp truy xuất tri thức chỉ-đọc |
+| 0.2.8 | [#6920](https://github.com/bytedance/deer-flow/pull/6920), [#5645](https://github.com/bytedance/deer-flow/pull/5645), [#7075](https://github.com/bytedance/deer-flow/pull/7075) | `AgentRuns.configuration_evidence()`, `read_artifact()`, `configuration_revision()`, và `ActionContext.interaction` (#6920). Bằng chứng run đã hoàn tất và cập nhật do host sở hữu cho các custom skill hiện có: `ExtensionRuntimeDeps.completed_run_evidence` và `skill_mutations`, với `CompletedRunEvidenceReader`, `CompletedRunSnapshot`, `CompletedRunEvent`, `CompletedRunEventPage`, `EvidenceLimits`, `SkillMutationService`, `MutationCapabilities`, `Proposal`, `ProposalBundle`, `BundleFile`, `Operation`, `AssessmentRef`, `AssetRevision`, `HostCheckResult`, `SkillRevisionView`, và lỗi dùng chung `HostCapabilityError` (#5645). Đối số `durable` của `configuration_revision()` (#7075) |
+| 0.2.9 | [#7138](https://github.com/bytedance/deer-flow/pull/7138) | `ExecutionFence`, và đối số `execution_fence` của `AgentRuns.start()` và `cancel()` |
+| 0.2.10 | [#7729](https://github.com/bytedance/deer-flow/pull/7729), [#7831](https://github.com/bytedance/deer-flow/pull/7831) | `AgentRuns.send_input()`, `list_inputs()`, `authorize_control()`, `dispatch_input()` (#7729). `CompactionEvent.task_id`, `run_id`, `thread_id`; compaction observer nhận task store đang chạy, và mọi task store đều mang theo `TaskInfo` của nó (#7831) |
+
+Chưa có bản phát hành nào xóa tên công khai.

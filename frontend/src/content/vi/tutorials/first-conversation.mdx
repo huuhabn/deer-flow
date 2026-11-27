@@ -1,0 +1,67 @@
+---
+title: Cuộc hội thoại đầu tiên
+description: Hướng dẫn này đưa bạn đi qua cuộc hội thoại hoàn chỉnh đầu tiên với agent trong DeerFlow — từ lúc khởi chạy ứng dụng đến khi hoàn thành công việc thực tế cùng agent.
+---
+
+import { Callout, Steps } from "nextra/components";
+
+# Cuộc hội thoại đầu tiên
+
+Hướng dẫn này đưa bạn đi qua cuộc hội thoại hoàn chỉnh đầu tiên với agent trong DeerFlow — từ lúc khởi chạy ứng dụng đến khi hoàn thành công việc thực tế cùng agent.
+
+## Điều kiện tiên quyết
+
+- Ứng dụng DeerFlow đang chạy (xem [Bắt đầu nhanh](/docs/application/quick-start))
+- Ít nhất một model đã được cấu hình trong `config.yaml`
+
+## Các bước thực hiện
+
+<Steps>
+
+### Mở không gian làm việc
+
+Mở [http://localhost:2026](http://localhost:2026) trong trình duyệt của bạn. Bạn sẽ thấy giao diện không gian làm việc hội thoại.
+
+### Gửi tin nhắn đầu tiên
+
+Nhập một câu hỏi vào ô nhập liệu, ví dụ:
+
+```
+Research the top 3 most popular open-source LLM frameworks in 2024 and compare their strengths and weaknesses.
+```
+
+Nhấn Enter để gửi.
+
+### Quan sát agent làm việc
+
+Bạn sẽ thấy agent bắt đầu xử lý:
+
+- Mở rộng phần **thinking steps** để xem nó đang gọi những tool nào
+- Theo dõi kết quả tìm kiếm được stream về
+- Chờ báo cáo cuối cùng được tạo ra
+
+### Tương tác với kết quả
+
+Sau khi báo cáo được tạo, bạn có thể:
+
+- Yêu cầu chi tiết hơn về một mục cụ thể
+- Yêu cầu xuất báo cáo thành tệp (agent sẽ sử dụng tool `present_files`)
+- Yêu cầu tạo biểu đồ dựa trên các kết quả nghiên cứu
+
+</Steps>
+
+## Điều gì vừa diễn ra
+
+Agent đã sử dụng DeerFlow Harness để:
+
+1. Nhận tin nhắn của bạn và thêm vào trạng thái của thread
+2. Chạy chuỗi middleware (nạp memory, tạo tiêu đề)
+3. Gọi LLM, và LLM quyết định tìm kiếm trên web
+4. Thực thi các lời gọi tool tìm kiếm web
+5. Tổng hợp kết quả thành một phản hồi có cấu trúc
+6. Cập nhật trạng thái thread với các artifact được tạo ra
+
+## Bước tiếp theo
+
+- [Sử dụng Tools và Skills](/docs/tutorials/use-tools-and-skills)
+- [Sử dụng Workspace](/docs/application/workspace-usage)

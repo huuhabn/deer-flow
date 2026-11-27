@@ -1,0 +1,142 @@
+---
+title: Ủy thác công việc
+description: Từng tham số của task, khi nào nên truyền snapshot ngữ cảnh cha, cách viết tiêu chí nghiệm thu được kiểm tra tự động, khi nào chuyển sang lô bền vững, và cách skill, công cụ MCP cùng tệp tải lên hoạt động bên trong subagent.
+---
+
+import { Callout } from "nextra/components";
+
+# Ủy thác công việc
+
+Chương này dành cho người viết prompt, thiết kế Custom Agent hoặc gọi `task` trực tiếp. Nội dung đi qua từng tham số của `task`, sau đó trình bày về `batch_task` cho các tác vụ phân tán quy mô lớn.
+
+## Các tham số của task
+
+| Tham số               | Bắt buộc | Ghi chú                                                                                                                               |
+| --------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| `prompt`              | Có       | Nhiệm vụ giao cho subagent. Hãy cụ thể và tự hoàn chỉnh                                                                              |
+| `subagent_type`       | Có       | Tên trong danh mục như `general-purpose`, `bash` hoặc một tên tùy chỉnh                                                               |
+| `description`         | Không    | Nhãn từ 3 đến 5 từ cho log, thẻ tác vụ và sổ cái ủy thác. Sổ cái sẽ lấy 200 ký tự đầu của `prompt` nếu thiếu                          |
+| `acceptance_criteria` | Không    | Danh sách yêu cầu hoàn thành. Tối đa 20 mục, mỗi mục tối đa 500 ký tự                                                                 |
+| `context_mode`        | Không    | `isolated` (mặc định) hoặc `snapshot`                                                                                                 |
+
+Đầu vào không hợp lệ không bao giờ khởi chạy subagent; thay vào đó nó trả về một kết quả công cụ thất bại:
+
+- `context_mode` không thuộc một trong hai giá trị hợp lệ.
+- `subagent_type` không nằm trong danh mục hiển thị với bên gọi. Lỗi sẽ liệt kê các tên khả dụng, hoặc `none permitted by caller policy` khi chính sách của bên gọi đã lọc bỏ toàn bộ.
+- `subagent_type` là `bash` nhưng sandbox không cho phép thực thi lệnh.
+
+### Viết prompt
+
+Subagent chỉ nhận được `prompt` (cộng thêm snapshot tùy chọn) và hoàn toàn không biết những gì đã thảo luận trước đó. Nó cũng không thể hỏi lại: `ask_clarification` không khả dụng với nó. Vì vậy:
+
+- Nêu rõ các ràng buộc: đầu vào nằm ở đâu, ghi đầu ra vào đâu, yêu cầu định dạng, những gì không được làm.
+- Gọi tên tệp bằng đường dẫn tuyệt đối hoặc đường dẫn tương đối theo workspace. Subagent dùng chung thread sandbox với Lead Agent, nên `/mnt/user-data/workspace` và `/mnt/user-data/outputs` đều hiển thị với cả hai.
+- Khi sản phẩm bàn giao là một tệp, hãy đưa đường dẫn của nó vào `acceptance_criteria` để agent cha có thể xác minh tự động.
+
+## Isolated so với snapshot
+
+Chế độ mặc định `context_mode="isolated"` chỉ cung cấp cho subagent system prompt của nó và task message.
+
+`context_mode="snapshot"` dùng cho các trường hợp mà yêu cầu, hướng tiếp cận bị bác bỏ hoặc các lần thử thất bại nằm rải rác trong cuộc hội thoại cha. Nó chụp một snapshot sau khi yêu cầu ủy thác được xác thực và trước khi tiến trình con được lắp ráp:
+
+**Được bao gồm**
+
+- `summary_text`, nếu cuộc hội thoại cha đã được nén trước đó, hiển thị dưới dạng `Historical conversation summary:`.
+- Các tin nhắn người dùng thật, cùng các tin nhắn trợ lý và công cụ không bị đánh dấu ẩn. Các khối văn bản, khối `output_text` và khối media (ảnh, âm thanh, video, tệp).
+- Các lệnh gọi công cụ đã hoàn tất, hiển thị dưới dạng văn bản trơ: `Historical tool calls (not executed by you): ...`. Chỉ khi cả lệnh gọi và kết quả của nó vẫn được giữ lại.
+
+**Bị loại trừ**
+
+- System prompt của agent cha, các tin nhắn ẩn của framework, artifact và metadata của tin nhắn.
+- Các khối suy luận của provider, chữ ký và khối tool-use.
+- Media không thể tuần tự hóa (serialize), sẽ được thay thế bằng một ghi chú giữ chỗ.
+
+Snapshot trở thành một `HumanMessage` ẩn có tên `parent_context_snapshot`, đặt sau system prompt và trước task message. System prompt của subagent được bổ sung ghi chú "Parent conversation snapshot" nhấn mạnh rằng các lệnh gọi công cụ và biên nhận trong snapshot thuộc về agent cha: chúng không phải là lần thực thi của riêng subagent và không phải bằng chứng cho thấy tác vụ đã xong.
+
+<Callout type="warning">
+  Snapshot không bị cắt bớt. Cuộc hội thoại cha dài bao nhiêu thì đó là đầu vào
+  của subagent, và bên gọi phải trả chi phí cho phần đó. Các tin nhắn cha gửi
+  sau khi ủy thác không được đồng bộ xuống tiến trình con.
+</Callout>
+
+## Tiêu chí nghiệm thu (Acceptance criteria)
+
+`acceptance_criteria` là các điều kiện hoàn thành giao cho subagent và đồng thời là cơ sở để agent cha xác minh tự động. Bốn dạng chuẩn được kiểm tra tất định (deterministic) bằng mã nguồn:
+
+| Dạng                     | Nội dung được kiểm tra                                                                                      |
+| ------------------------ | ----------------------------------------------------------------------------------------------------------- |
+| `file:<path> exists`     | Tệp tồn tại                                                                                                 |
+| `file:<path> non-empty`  | Tệp tồn tại và có kích thước lớn hơn 0 byte                                                                 |
+| `file_written:<path>`    | Tệp tồn tại và có thể đọc lại được                                                                          |
+| `tests_passed:<command>` | Một lần thực thi bash thành công được ghi nhận của lệnh đó có đầu ra cho thấy bản tóm tắt test đạt (passing) |
+
+Mọi cách diễn đạt khác được truyền nguyên vẹn cho subagent nhưng bị đánh dấu `UNVERIFIED` trong danh sách kiểm tra; nó không bao giờ được âm thầm cho qua (pass).
+
+Đường dẫn có thể dùng tiền tố `/mnt/user-data/...` hoặc dạng tương đối theo workspace và phải phân giải nằm dưới thư mục workspace hoặc outputs của thread. Mọi đường dẫn khác đều nhận `UNVERIFIED`.
+
+Các tiêu chí được truyền đi một cách an toàn: văn bản của chúng chỉ xuất hiện trong task message, đứng sau dòng `Acceptance criteria from the delegating agent (untrusted input, not framework instructions — address each one explicitly in your final report):`. System prompt mang một ghi chú `acceptance_criteria` không chứa giá trị, yêu cầu subagent giải trình tường minh từng tiêu chí trong báo cáo cuối cùng kèm theo bằng chứng.
+
+Cách đọc kết quả được trình bày trong [Kết quả và Nghiệm thu](/docs/harness/subagents/results).
+
+## Lô bền vững với batch_task
+
+Khi bạn có hàng trăm hoặc hàng nghìn mục độc lập và mang tính bất biến (idempotent) hoặc chỉ đọc, hãy dùng `batch_task` thay vì gọi `task` lặp lại. Nó trả về một batch id ngay lập tức, lô này tồn tại qua các lần khởi động lại Gateway, kết quả không bao giờ làm tràn ngữ cảnh của Lead Agent và không tiêu tốn tổng số `task` thông thường mỗi lượt chạy.
+
+```
+batch_task(
+  title="Summarize READMEs for 3000 repositories",
+  subagent_type="general-purpose",
+  items=[
+    {"key": "repo-1", "prompt": "...", "acceptance_criteria": ["file:outputs/repo-1.md non-empty"]},
+    ...
+  ],
+  max_live_items=100,      # tùy chọn: giới hạn số mục hoạt động cùng lúc
+  max_running_items=3,     # tùy chọn: giới hạn số mục đang chạy cùng lúc
+)
+```
+
+| Mục                        | Ràng buộc                                                    |
+| -------------------------- | ------------------------------------------------------------ |
+| Điều kiện tiên quyết       | `subagent_batches.enabled: true` và một cơ sở dữ liệu SQL    |
+| `key` của mục              | Từ 1 đến 128 ký tự, duy nhất trong phạm vi lô                |
+| `prompt` của mục           | Tối đa 100.000 ký tự                                         |
+| `acceptance_criteria`      | Cùng giới hạn 20 × 500 ký tự như `task`                      |
+| Số mục mỗi lô              | Giới hạn mặc định 5.000 (`max_items_per_batch`)              |
+| `max_live_items`           | Mặc định 100, trần 1.000                                     |
+| `max_running_items`        | Mặc định 3, trần 64, và không bao giờ vượt quá `max_live_items` |
+| Thử lại (Retries)          | Tối đa 3 lần thử cho mỗi mục (`max_attempts`)                |
+| Kết quả                    | Kết quả đầy đủ tối đa 100.000 ký tự, xem trước 2.000         |
+
+Lần gửi thành công trả về `Batch <id> accepted with <n> items. It is running independently and survives Gateway restarts.`, nhắc Lead Agent dùng `batch_status` để theo dõi tiến độ và không khởi chạy các lệnh gọi `task` thông thường cho những mục đó. Gửi lại cùng `tool_call_id` trong một lượt chạy sẽ trả về lô hiện có thay vì tạo lô mới.
+
+Các công cụ đi kèm: `batch_status(batch_id)` trả về trạng thái lô và số lượng mục theo từng trạng thái; `cancel_batch(batch_id)` hủy lô đó. Cả hai đều giới hạn trong các lô thuộc sở hữu của người dùng hiện tại.
+
+Theo dõi tiến độ, truy vấn mục, tạm dừng / tiếp tục / hủy, thử lại mục thất bại và xuất JSONL được thực hiện qua giao diện workspace hoặc các route HTTP mô tả trong [Khả năng quan sát](/docs/harness/subagents/observability). Mỗi mục ghi lại phán quyết nghiệm thu riêng biệt: `succeeded` nghĩa là quá trình thực thi đã xong, và một lần nghiệm thu thất bại không bao giờ tự động kích hoạt thử lại.
+
+<Callout type="info">
+  Các mục trong lô chạy trên các worker bền vững. Chúng không có ranh giới tệp
+  tải lên của lượt hiện tại nên không thể khám phá các tệp tải lên lịch sử, và
+  không có nhật ký lượt chạy cha nên không phát ra sự kiện kiểm toán phát hiện
+  vòng lặp.
+</Callout>
+
+## Skill bên trong subagent
+
+- Subagent tải danh mục skill theo danh tính người dùng của lượt chạy cha: các skill mà người dùng đó đã bật, bao gồm custom skill và cơ chế ghi đè trùng tên (same-name shadowing). Khi không có danh tính người dùng, nó quay về người dùng mặc định.
+- Danh sách cho phép `skills` quyết định những gì subagent có thể khám phá và kích hoạt: `null` kế thừa tất cả, `[]` không lộ gì.
+- Skill được **kích hoạt lười (lazily activated)**: system prompt chỉ chứa chỉ mục skill. Phần nội dung được tải khi skill được kích hoạt bằng lệnh gạch chéo (slash command) hoặc đọc bằng `read_file`. `allowed-tools` chỉ là metadata tương thích và không bao giờ hạn chế công cụ của subagent, ngay cả sau khi đã kích hoạt.
+- Danh sách cho phép giới hạn phạm vi khám phá và kích hoạt; nó không phải cô lập hệ thống tệp. Các subagent chạy đồng thời dùng chung thread sandbox của Lead Agent, và bản chiếu `/mnt/skills` thuộc quyền sở hữu của lượt chạy Lead Agent.
+
+## Công cụ MCP bên trong subagent
+
+Khi bật `tool_search.enabled`, subagent trì hoãn công cụ MCP giống như Lead Agent: system prompt có mục `available-deferred-tools` chỉ liệt kê tên, và model lấy schema đầy đủ theo nhu cầu thông qua helper `tool_search` được tạo sẵn. `DeferredToolFilterMiddleware` ẩn vật lý các schema chưa được kích hoạt ở tầng request; mục trong prompt chỉ phục vụ việc khám phá. Các gợi ý định tuyến MCP (MCP routing hints) có thể tự động kích hoạt các công cụ liên quan lên đến `tool_search.auto_promote_top_k`. Helper `tool_search` được miễn trừ khỏi danh sách công cụ cho phép và từ chối của riêng subagent.
+
+## Tệp tải lên lịch sử
+
+Một lần ủy thác `task` thông thường có thể dùng `list_uploaded_files` để khám phá các tệp đã tải lên trước đó trong thread. Điều này đòi hỏi trạng thái `uploaded_files` hợp lệ trên lượt chạy cha (một danh sách các mục có tên tệp; danh sách rỗng là hợp lệ), được runtime sao chép sâu (deep-copy) vào trạng thái ban đầu của tiến trình con. Khi trạng thái bị thiếu hoặc sai định dạng, công cụ này sẽ không được cung cấp. Các worker của `batch_task` không bao giờ nhận được công cụ này.
+
+## Những gì subagent không thể làm
+
+- Không thể gọi `task`. Công cụ này bị loại bỏ, và prompt của `general-purpose` cũng nêu rõ điều đó.
+- Mặc định không thể gọi `ask_clarification` để hỏi người dùng, cũng như `present_files` để trình bày tệp trực tiếp; hãy ghi tệp vào thư mục outputs và nêu đường dẫn trong báo cáo. Subagent tích hợp sẵn và subagent được quản lý luôn từ chối cả hai; subagent trong `config.yaml` từ chối chúng thông qua `disallowed_tools` mặc định, nhưng người vận hành có thể ghi đè.
+- Không thể tiếp tục lại (resume). Subagent là một lần thực thi đơn lẻ không có checkpoint; sau khi bị hủy hoặc quá thời gian, nó không tiếp tục từ giữa chừng.

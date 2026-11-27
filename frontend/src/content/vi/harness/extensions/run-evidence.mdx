@@ -1,0 +1,339 @@
+---
+title: Bằng chứng Run
+description: Các trình đọc chỉ-đọc cho phép một dịch vụ hoặc một route tìm các run đã thay đổi và đọc các sự kiện đã lưu của chúng. Bao gồm service reader toàn cục và request reader theo phạm vi caller, ba phương thức reader cùng kiểu trả về, ngữ nghĩa con trỏ, xóa bản ghi, che giấu dữ liệu, khác biệt giữa các backend, dịch vụ polling và route theo từng người dùng.
+---
+
+import { Callout } from "nextra/components";
+
+# Bằng chứng Run
+
+Middleware và lifecycle hook nhìn thấy một run trong lúc nó diễn ra. Một **run evidence reader** cho phép extension xem lại các run sau đó, từ các bản ghi mà Gateway đã lưu bền vững: những run nào tồn tại, chúng kết thúc ở trạng thái nào và luồng sự kiện mà mỗi run đã ghi. Đây là cách một extension xây dựng tính năng xuất dữ liệu, chỉ mục kiểm toán hoặc bảng điều khiển mà không cần móc vào từng lệnh gọi.
+
+Reader là chỉ-đọc. Không có phương thức nào ghi vào host.
+
+## Lấy một reader
+
+Có hai loại reader, và chúng chỉ khác nhau ở phạm vi dữ liệu nhìn thấy được:
+
+| Reader           | Cách lấy                                                                  | Nhìn thấy                                      | Dùng trong                   |
+| ---------------- | ------------------------------------------------------------------------- | ---------------------------------------------- | ---------------------------- |
+| Service reader   | `ExtensionRuntimeDeps.run_evidence_reader`, truyền vào `start()`          | Run và sự kiện của mọi người dùng              | Dịch vụ: bộ xuất, đánh chỉ mục |
+| Request reader   | `resolve_run_evidence_reader(request)` hoặc `require_run_evidence_reader(request)` | Chỉ các run và sự kiện của chính caller đã xác thực | Các route đóng góp      |
+
+Cả hai đều triển khai cùng giao diện `RunEvidenceReader` mô tả dưới đây.
+
+### Service reader
+
+Gateway trao một reader cho mỗi dịch vụ:
+
+```python
+class MyService:
+    async def start(self, deps):
+        reader = deps.run_evidence_reader
+        if reader is None:
+            return  # host này không cung cấp bằng chứng run
+```
+
+Gateway luôn cung cấp nó. `None` có nghĩa là extension đang chạy trên một host không triển khai reader. Hãy xử lý trường hợp đó là "không được hỗ trợ", không bao giờ coi là "không có run nào". Vòng đời và thứ tự dịch vụ được trình bày trong [Dịch vụ và Route](/docs/harness/extensions/services-and-routes); reader sử dụng được từ thời điểm `start()` được gọi cho đến khi `stop()` trả về.
+
+<Callout type="warning">
+  Service reader có tầm nhìn **toàn cục**: nó thấy run và sự kiện của mọi người
+  dùng. Dịch vụ không có request principal, nên Gateway chủ đích không gắn
+  reader này với người dùng nào. Nội dung sự kiện được trả về nguyên trạng như
+  đã lưu. Không bao giờ trả dữ liệu từ nó trực tiếp cho caller; route handler
+  phải dùng request reader thay thế.
+</Callout>
+
+### Request reader
+
+Một route handler yêu cầu host cung cấp một reader gắn với request hiện tại:
+
+| Helper                                  | Host hỗ trợ      | Caller thiếu quyền     | Host không hỗ trợ        |
+| --------------------------------------- | ---------------- | ---------------------- | ------------------------ |
+| `resolve_run_evidence_reader(request)`  | Trả về reader    | Ném `PermissionError`  | Trả về `None`            |
+| `require_run_evidence_reader(request)`  | Trả về reader    | Ném `PermissionError`  | Ném `NotImplementedError` |
+
+Ánh xạ chúng ở ranh giới HTTP của bạn: `PermissionError` sang `403`, và `None` hoặc `NotImplementedError` sang `503`. Mọi ngoại lệ khác từ resolver của host đều lan truyền nguyên trạng. Không helper nào lùi về dùng service reader.
+
+Gateway gắn reader từ thông tin xác thực của request, không bao giờ từ bất kỳ thứ gì caller gửi lên:
+
+- Caller phải được xác thực và giữ quyền **`runs:read`**. Mặc định mọi người dùng đã đăng nhập đều có quyền này. Khi `authorization.enabled` được bật trong `config.yaml`, provider đã cấu hình sẽ quyết định. Personal access token cũng phải mang scope `runs:read`.
+- Reader được giới hạn phạm vi theo user ID của chính caller: nó chỉ thấy các run được ghi nhận với người dùng đó là chủ sở hữu, và không thấy gì khác.
+- Admin và caller nội bộ **không** được mở rộng quyền: request reader của admin chỉ thấy các run của chính admin đó, không thấy của mọi người.
+
+Một con trỏ (cursor) từ reader này sẽ bị từ chối bởi một reader có phạm vi khác, nên con trỏ cấp cho một người dùng không thể bị phát lại bởi người khác. Xem [Quy tắc con trỏ](#quy-tắc-con-trỏ).
+
+## Giao diện reader
+
+`RunEvidenceReader` có ba phương thức async, tất cả đều chỉ nhận đối số từ khóa (keyword-only):
+
+| Phương thức                                                            | Trả về                  | Công dụng                                            |
+| ---------------------------------------------------------------------- | ----------------------- | ---------------------------------------------------- |
+| `list_changed_runs(cursor=..., limit=...)`                             | `RunPage`               | Khám phá các run được tạo hoặc thay đổi kể từ một con trỏ |
+| `list_run_events(thread_id=..., run_id=..., after_seq=..., limit=...)` | `RunEventPage`          | Đọc các sự kiện đã lưu của một run, tiến tiếp từ một số thứ tự |
+| `get_run_status(thread_id=..., run_id=...)`                            | `RunStatusView \| None` | Đọc trạng thái chính thức của một run đã biết        |
+
+`limit` phải là số nguyên từ 1 đến 2000; giá trị khác ném `ValueError`. `after_seq` phải là `None` hoặc số nguyên không âm.
+
+### Kiểu trả về
+
+Mọi kiểu trả về đều là frozen dataclass từ `deerflow_extension_api`.
+
+**`RunStatusView`**: trạng thái vòng đời của một run.
+
+| Trường                  | Ý nghĩa                                                                            |
+| ----------------------- | ---------------------------------------------------------------------------------- |
+| `thread_id`, `run_id`   | Định danh của run                                                                  |
+| `status`                | `pending`, `running`, `success`, `error`, `timeout`, hoặc `interrupted`            |
+| `created_at`, `updated_at` | Dấu thời gian dạng chuỗi                                                        |
+| `error`                 | Thông báo lỗi, khi run thất bại                                                    |
+| `stop_reason`           | Lý do run dừng sớm, nếu có                                                         |
+
+**`RunEventView`**: một sự kiện đã lưu bền vững.
+
+| Trường                   | Ý nghĩa                                                              |
+| ------------------------ | -------------------------------------------------------------------- |
+| `thread_id`, `run_id`    | Run mà sự kiện thuộc về                                              |
+| `seq`                    | Số thứ tự, tăng dần trong phạm vi **thread**                         |
+| `event_type`, `category` | Loại sự kiện, như event store đã ghi nhận                            |
+| `content`                | Payload sự kiện, giữ nguyên                                          |
+| `metadata`               | Metadata sự kiện, đã loại bỏ khóa `auth_token` cũ                    |
+| `created_at`             | Dấu thời gian dạng chuỗi                                             |
+
+**`RunPage`**: `items` (tuple gồm `RunStatusView`), `next_cursor`, và `has_more`.
+
+**`RunEventPage`**: `items` (tuple gồm `RunEventView`), `next_after_seq`, và `has_more`.
+
+`content` và `metadata` là bản sao sâu (deep copy). Các trường của dataclass là bất biến, nhưng bạn có thể sửa đổi các dict và list lồng nhau nhận được mà không ảnh hưởng đến bộ nhớ của host.
+
+## Khám phá các run đã thay đổi
+
+`list_changed_runs` trả về các run theo một thứ tự ổn định, thay đổi cũ nhất trước. Phân trang qua nó bằng cách truyền `next_cursor` của trang trước vào lần gọi tiếp theo:
+
+- `cursor=None` bắt đầu từ đầu.
+- `has_more=True` nghĩa là hiện có sẵn một trang nữa.
+- Một trang rỗng nghĩa là bạn đã bắt kịp. `next_cursor` của nó là chính con trỏ bạn vừa truyền vào, hãy giữ lại và poll lại sau.
+
+Chỉ các agent run mới xuất hiện. Các thao tác khác mà host ghi nhận trên thread, như ghi checkpoint, ghi artifact, phân nhánh và xóa, được loại trừ khỏi nguồn cấp và khỏi `get_run_status`.
+
+Một run xuất hiện lại mỗi khi nó thay đổi. Nguồn cấp không chứa một mục cho mỗi run; nó chứa trạng thái **hiện tại** của mỗi run đã thay đổi sau con trỏ của bạn. Một run được tạo, bắt đầu và kết thúc giữa hai lần poll sẽ chỉ hiện lên một lần, ở trạng thái đã kết thúc.
+
+### Điều gì được tính là thay đổi
+
+Mỗi run có một vị trí thay đổi (change position) mà host tăng lên khi run được tạo, thay đổi trạng thái vòng đời, bị hủy hoặc được cập nhật tên mô hình. Ảnh chụp tiến độ và lease heartbeat không làm tăng vị trí này, nên một run chạy dài không làm ngập nguồn cấp trong khi đang làm việc.
+
+Các run tồn tại trước khi tính năng theo dõi thay đổi được thêm có vị trí bằng không. Chúng xuất hiện trước tiên, sắp xếp theo run ID.
+
+### Quy tắc con trỏ
+
+Con trỏ là một chuỗi mờ (opaque string). Hãy lưu nó, truyền lại nó và đừng phân tích cú pháp của nó.
+
+- **Phát lại, không bao giờ bỏ sót.** Tái sử dụng một con trỏ luôn hợp lệ và có thể trả về các run bạn đã thấy trước đó. Một run thay đổi sau khi bạn nhận nó sẽ quay lại với trạng thái mới. Một run bạn chưa từng nhận không thể bị bỏ qua.
+- **Lưu sau khi xuất đầu ra.** Chỉ lưu `next_cursor` sau khi công việc cho trang đó đã được lưu bền vững. Nếu bạn gặp sự cố ở giữa chừng, lần poll tiếp theo sẽ phát lại trang đó. Hãy làm cho quá trình xử lý của bạn có tính lũy đẳng (idempotent), ví dụ bằng cách ghi đè bản ghi theo từng run thay vì nối thêm.
+- **Gắn với phạm vi.** Con trỏ thuộc về reader đã phát hành nó. Truyền một con trỏ cho reader có phạm vi hiển thị khác, con trỏ sai định dạng, hoặc từ phiên bản không hỗ trợ sẽ ném `InvalidRunEvidenceCursor`, một lớp con của `ValueError`. Khôi phục bằng cách bắt đầu lại từ `None`, thao tác này sẽ phát lại mọi thứ nhìn thấy được.
+
+### Xóa bản ghi
+
+Nguồn cấp **không** báo cáo việc xóa. Một run bị xóa biến mất khỏi các trang tương lai và khỏi `get_run_status`, nhưng không có gì báo cho bạn biết nó đã biến mất. Nếu extension của bạn nhân bản (mirror) các run và phải bỏ các run đã xóa, hãy định kỳ gọi `get_run_status` cho các run bạn biết và coi `None` là đã xóa.
+
+`get_run_status` trả về `None` bất cứ khi nào run không nhìn thấy được: nó không tồn tại, đã bị xóa, `thread_id` không khớp với run, hoặc nó nằm ngoài phạm vi của reader.
+
+## Đọc sự kiện của một run
+
+`list_run_events` phân trang tiến qua các sự kiện đã lưu của một run:
+
+- `after_seq=None` bắt đầu từ sự kiện đầu tiên. Truyền `next_after_seq` của mỗi trang để tiếp tục.
+- Giá trị `seq` tăng dần nhưng không liên tục trong một run, vì bộ đếm được dùng chung bởi mọi run trong thread. Luôn tiếp tục từ `next_after_seq` thay vì tự tính số tiếp theo.
+- Một run không tồn tại hoặc không nhìn thấy được sẽ trả về trang rỗng, không bao giờ báo lỗi, nên caller không thể dò tìm run ID ngoài phạm vi của mình.
+
+Trạng thái luôn đến từ run store, vốn là nguồn chân lý. Đừng suy luận trạng thái cuối của run từ sự kiện cuối cùng của nó.
+
+## Các backend lưu trữ
+
+| Thiết lập                                | Vị trí run và con trỏ                                                                     |
+| ---------------------------------------- | ----------------------------------------------------------------------------------------- |
+| `database.backend: sqlite` hoặc `postgres` | Lưu trong cơ sở dữ liệu. Vị trí và con trỏ vẫn hợp lệ qua các lần khởi động lại Gateway   |
+| `database.backend: memory`               | Giữ trong bộ nhớ tiến trình. Mọi run và vị trí đều mất khi khởi động lại                  |
+
+Sự kiện đến từ kho `run_events` đã cấu hình (`memory`, `db`, hoặc `jsonl`) và dùng cách đánh số `seq` riêng của nó.
+
+<Callout type="warning">
+  Với backend memory, **đừng lưu bền vững con trỏ qua các lần khởi động lại**.
+  Tiến trình mới đánh số thay đổi lại từ không, và con trỏ cũ sẽ trỏ vượt quá
+  tất cả chúng, khiến reader trả về các trang rỗng cho đến khi tiến trình mới
+  bắt kịp vị trí đã lưu. Hãy bắt đầu từ `None` sau mỗi lần khởi động lại, hoặc
+  chỉ giữ con trỏ trong bộ nhớ.
+</Callout>
+
+## Ví dụ: dịch vụ tổng hợp run
+
+Dịch vụ này poll reader và ghi nhận, cho mỗi run đã kết thúc, số lượng sự kiện của từng loại mà nó đã lưu. Nó giữ con trỏ trong bộ nhớ, nên sẽ quét lại từ đầu sau khi khởi động lại. Một bộ xuất thực tế sẽ lưu con trỏ cạnh đầu ra của nó.
+
+```python filename="deerflow_extension_digest/__init__.py"
+"""Count persisted event types for every finished run."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections import Counter
+from collections.abc import Mapping
+from typing import Any
+
+from deerflow_extension_api import (
+    ExtensionRegistry,
+    ExtensionRuntimeDeps,
+    InvalidRunEvidenceCursor,
+    RunEvidenceReader,
+    extension,
+)
+
+logger = logging.getLogger(__name__)
+
+TERMINAL = {"success", "error", "timeout", "interrupted"}
+
+
+class RunDigestService:
+    def __init__(self, interval_seconds: float) -> None:
+        self.interval_seconds = interval_seconds
+        self.cursor: str | None = None
+        self.digests: dict[str, Counter[str]] = {}
+        self._task: asyncio.Task[None] | None = None
+
+    async def start(self, deps: ExtensionRuntimeDeps) -> None:
+        reader = deps.run_evidence_reader
+        if reader is None:
+            logger.warning("run evidence is not available on this host; digest disabled")
+            return
+        self._task = asyncio.create_task(self._poll(reader))
+
+    async def stop(self) -> None:
+        if self._task is not None:
+            self._task.cancel()
+            await asyncio.gather(self._task, return_exceptions=True)
+            self._task = None
+
+    async def _poll(self, reader: RunEvidenceReader) -> None:
+        while True:
+            try:
+                await self.sync_once(reader)
+            except Exception:
+                logger.exception("run digest sync failed; retrying")
+            await asyncio.sleep(self.interval_seconds)
+
+    async def sync_once(self, reader: RunEvidenceReader) -> None:
+        while True:
+            try:
+                page = await reader.list_changed_runs(cursor=self.cursor, limit=100)
+            except InvalidRunEvidenceCursor:
+                logger.warning("stored cursor rejected; rescanning from the beginning")
+                self.cursor = None
+                continue
+            for run in page.items:
+                if run.status in TERMINAL:
+                    self.digests[run.run_id] = await self._count_events(reader, run.thread_id, run.run_id)
+            # Advance only after this page's output is recorded. Replaying a
+            # page is harmless because each digest is recomputed, not appended.
+            self.cursor = page.next_cursor
+            if not page.has_more:
+                return
+
+    async def _count_events(self, reader: RunEvidenceReader, thread_id: str, run_id: str) -> Counter[str]:
+        counts: Counter[str] = Counter()
+        after_seq: int | None = None
+        while True:
+            page = await reader.list_run_events(thread_id=thread_id, run_id=run_id, after_seq=after_seq, limit=500)
+            counts.update(event.event_type for event in page.items)
+            after_seq = page.next_after_seq
+            if not page.has_more:
+                return counts
+
+
+@extension(api="0.2.0", name="digest")
+def install(registry: ExtensionRegistry, config: Mapping[str, Any]) -> None:
+    registry.service(RunDigestService(float(config.get("interval_seconds", 30))))
+```
+
+Những điểm đáng sao chép:
+
+- `start()` chỉ tạo tác vụ polling và trả về, nên quá trình khởi động Gateway không bị giữ lại.
+- `stop()` hủy tác vụ và chờ nó, nằm gọn trong ngân sách dừng 30 giây.
+- Bản tổng hợp cho một run được tính lại mỗi khi run xuất hiện, nên các trang bị phát lại không gây đếm trùng.
+- `InvalidRunEvidenceCursor` đặt lại con trỏ về `None` thay vì làm dừng dịch vụ.
+- Một ngoại lệ trong một lần đồng bộ được ghi log, và lần poll tiếp theo tiếp tục từ con trỏ đã lưu gần nhất.
+
+## Ví dụ: các run của chính caller
+
+Route này trả về các run thay đổi gần đây của người dùng đã đăng nhập, từng trang một. Nó dùng request reader, nên host đảm bảo mỗi caller chỉ thấy các run của riêng mình. Nó khai báo `api="0.2.3"` vì các helper request-reader lần đầu xuất hiện ở phiên bản contract đó.
+
+```python filename="deerflow_extension_myruns/__init__.py"
+"""List the caller's own recently changed runs."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Any
+
+from deerflow_extension_api import (
+    ExtensionRegistry,
+    InvalidRunEvidenceCursor,
+    RunEvidenceReader,
+    extension,
+    require_run_evidence_reader,
+)
+from fastapi import APIRouter, Depends, HTTPException, Request
+
+
+def caller_reader(request: Request) -> RunEvidenceReader:
+    try:
+        return require_run_evidence_reader(request)
+    except NotImplementedError as exc:
+        raise HTTPException(status_code=503, detail="run evidence is not available on this host") from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+
+def build_router() -> APIRouter:
+    router = APIRouter(prefix="/api/ext-myruns", tags=["ext-myruns"])
+
+    @router.get("/runs")
+    async def my_runs(
+        cursor: str | None = None,
+        limit: int = 50,
+        reader: RunEvidenceReader = Depends(caller_reader),
+    ) -> dict[str, Any]:
+        try:
+            page = await reader.list_changed_runs(cursor=cursor, limit=min(max(limit, 1), 200))
+        except InvalidRunEvidenceCursor as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "runs": [{"thread_id": run.thread_id, "run_id": run.run_id, "status": run.status} for run in page.items],
+            "next_cursor": page.next_cursor,
+            "has_more": page.has_more,
+        }
+
+    return router
+
+
+@extension(api="0.2.3", name="myruns")
+def install(registry: ExtensionRegistry, config: Mapping[str, Any]) -> None:
+    registry.routers((build_router(),))
+```
+
+| Request                                                    | Phản hồi                                                                 |
+| ---------------------------------------------------------- | ------------------------------------------------------------------------ |
+| Không có phiên                                             | `401` từ host, trước khi handler chạy                                    |
+| Đã đăng nhập, không có `runs:read`                         | `403 {"detail": "run evidence requires an authenticated user with runs:read"}` |
+| Đã đăng nhập                                               | `200` chỉ gồm các run của caller, kèm `next_cursor` và `has_more`        |
+| `?cursor=` không phải cấp cho caller này                   | `400 {"detail": "invalid run evidence cursor"}`, hoặc `run evidence cursor scope does not match this reader` cho con trỏ của người khác |
+| Trên host không có bằng chứng theo phạm vi request         | `503 {"detail": "run evidence is not available on this host"}`          |
+
+Client lưu `next_cursor` và truyền lại qua `?cursor=` để tiếp tục. Con trỏ gắn với caller, nên việc để lộ nó cho người dùng khác không giúp họ lấy được gì.
+
+## Lỗi thường gặp
+
+- **Coi trang rỗng là không được hỗ trợ.** Rỗng nghĩa là đã bắt kịp. Không được hỗ trợ là `run_evidence_reader is None`.
+- **Tăng con trỏ trước khi lưu công việc.** Một sự cố ngay sau đó sẽ bỏ sót vĩnh viễn một trang. Hãy lưu sau.
+- **Kỳ vọng một mục cho mỗi run.** Một run xuất hiện lại mỗi khi nó thay đổi. Hãy đánh khóa đầu ra của bạn theo `run_id`.
+- **Chờ đợi sự kiện xóa.** Không có sự kiện đó. Hãy đối soát bằng `get_run_status`.
+- **Phục vụ service reader cho người dùng.** Nó nhìn thấy mọi người dùng. Route handler phải dùng `require_run_evidence_reader(request)`, thứ mà host giới hạn phạm vi cho caller.

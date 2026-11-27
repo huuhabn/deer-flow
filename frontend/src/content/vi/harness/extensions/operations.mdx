@@ -1,0 +1,260 @@
+---
+title: Vận hành Extension
+description: Cách người vận hành cài đặt, nâng cấp, bật, tắt và gỡ bỏ extension bằng trình quản lý extension. Bao gồm tệp config.yaml nào được dùng, bản ghi plugins, các nguồn được chấp nhận, snapshot cục bộ, rollback giao dịch và khóa, triển khai với Docker và Helm, và khôi phục Gateway khi một extension bắt buộc ngăn khởi động.
+---
+
+import { Callout } from "nextra/components";
+
+# Vận hành Extension
+
+Chương này dành cho người vận hành. Nó mô tả những gì trình quản lý extension thực hiện trên một bản checkout, đầu ra của từng lệnh và cách một extension đã cài đặt đi vào production image. Để viết một extension, hãy bắt đầu với [Bắt đầu nhanh](/docs/harness/extensions/quick-start).
+
+## Các lệnh
+
+Chạy các wrapper `make` từ thư mục gốc của bản checkout DeerFlow. Mỗi lệnh đều gọi cùng một CLI từ `backend/`:
+
+| Target `make`                          | CLI (chạy từ `backend/`)                                                       | Tác dụng                                                                |
+| -------------------------------------- | ------------------------------------------------------------------------------ | ----------------------------------------------------------------------- |
+| `make extension-install SOURCE=<src>`  | `deerflow extensions install <src> [--yes] [--required]`                        | Cài đặt gói và thêm một bản ghi `plugins:` đang bật                     |
+| `make extension-upgrade SOURCE=<src>`  | `deerflow extensions upgrade <src> [--yes]`                                     | Thay thế gói đã cài, giữ nguyên thiết lập trong bản ghi của nó          |
+| `make extension-list`                  | `deerflow extensions list`                                                      | In các extension đã cấu hình theo thứ tự nạp                            |
+| `make extension-enable NAME=<name>`    | `deerflow extensions enable <name>`                                             | Đặt `enabled: true`                                                     |
+| `make extension-disable NAME=<name>`   | `deerflow extensions disable <name>`                                            | Đặt `enabled: false`; gói và `config` được giữ lại                      |
+| `make extension-remove NAME=<name>`    | `deerflow extensions remove <name>`                                             | Xóa bản ghi, gỡ cài đặt gói, xóa snapshot của nó                        |
+
+Gọi trực tiếp CLI bằng `uv run --frozen --no-group extensions deerflow extensions <command>`, đó là cách các wrapper hoạt động. Việc chạy không có nhóm phụ thuộc `extensions` đảm bảo một gói extension bị hỏng hoặc thiếu không thể ngăn bạn liệt kê, tắt hoặc gỡ bỏ nó.
+
+`NAME` khớp với `name` của bản ghi, `package` của nó (tên phân phối, so sánh sau khi chuẩn hóa), hoặc giá trị `use`. Phải có đúng một bản ghi khớp, nếu không lệnh thất bại với `expected exactly one configured extension matching '<name>'`.
+
+**Mọi lệnh chỉ có hiệu lực sau khi khởi động lại Gateway.** Gateway đọc `plugins:` một lần trong lúc xây dựng ứng dụng.
+
+### Đầu ra
+
+`install` và `upgrade` hỏi xác nhận trừ khi truyền `--yes`:
+
+```text
+Warning: a Python extension executes code with Gateway privileges.
+Install this trusted source? [y/N]
+```
+
+Trả lời bất kỳ thứ gì khác `y` hoặc `yes` sẽ in `Extension installation cancelled.` (hoặc `Extension upgrade cancelled.`) và thoát với mã trạng thái 2. Chỉ truyền `--yes` trong tự động hóa khi nguồn đã được xem xét trước: build backend của gói chạy trong lúc cài đặt, và mã của nó chạy bên trong Gateway.
+
+Khi thành công:
+
+```text
+Installed and enabled hello (deerflow-extension-hello). Restart DeerFlow to load it.
+Upgraded hello (deerflow-extension-hello). Restart DeerFlow to load it.
+Enabled hello. Restart DeerFlow to apply the change.
+Disabled hello. Restart DeerFlow to apply the change.
+Removed hello. Restart DeerFlow to apply the change.
+```
+
+`list` in ra bảng phân cách bằng tab. Một bản ghi viết tay không có `name` hoặc `package` hiển thị giá trị `use` làm tên và `-` làm gói:
+
+```text
+NAME	STATE	PACKAGE	ENTRY POINT
+hello	enabled	deerflow-extension-hello	deerflow_extension_hello:install
+my_local_ext:install	enabled	-	my_local_ext:install
+```
+
+Mọi lỗi đều in `extension command failed: <reason>` ra stderr và thoát với mã trạng thái 1. Các lý do được liệt kê trong [Xử lý sự cố](/docs/harness/extensions/troubleshooting).
+
+## Tệp config.yaml nào được dùng
+
+Trình quản lý chọn một tệp và chỉ chỉnh sửa khối `plugins:` của nó:
+
+1. `DEER_FLOW_CONFIG_PATH`, khi được đặt.
+2. Ngược lại là `config.yaml` tại thư mục gốc của checkout, khi nó tồn tại hoặc khi `backend/config.yaml` không tồn tại.
+3. Ngược lại là `backend/config.yaml` cũ.
+
+Thư mục gốc của checkout là `DEER_FLOW_PROJECT_ROOT` khi được đặt, nếu không là thư mục cha gần nhất của thư mục hiện tại có chứa `backend/pyproject.toml`.
+
+Gateway phân giải cấu hình của nó theo cùng thứ tự ưu tiên `DEER_FLOW_CONFIG_PATH` trước tiên. Nếu bạn chạy Gateway với đường dẫn cấu hình không mặc định, hãy đặt cùng biến đó khi chạy trình quản lý, nếu không nó sẽ sửa một tệp mà Gateway không bao giờ đọc.
+
+Trình quản lý kiểm tra hợp lệ tệp trước khi chạy bất kỳ lệnh `uv` nào. Nó từ chối tiếp tục khi tệp bị thiếu (`DeerFlow config not found: <path>`), không phải YAML hợp lệ, có phần gốc không phải mapping, có giá trị `plugins` không phải danh sách, hoặc chứa `plugins:` hai lần ở cấp cao nhất.
+
+## Bản ghi plugins
+
+```yaml
+plugins:
+  - name: hello
+    package: deerflow-extension-hello
+    use: deerflow_extension_hello:install
+    enabled: true
+    required: false
+    config:
+      slow_ms: 200
+    # table_prefix: hello_
+```
+
+| Trường         | Mặc định | Do trình quản lý ghi | Ý nghĩa                                                                                             |
+| -------------- | -------- | -------------------- | --------------------------------------------------------------------------------------------------- |
+| `use`          | bắt buộc | có                   | Entry point dưới dạng `module.path:install`                                                         |
+| `name`         | không    | có                   | Tên hiển thị cho người vận hành: tên entry-point từ metadata gói                                    |
+| `package`      | không    | có                   | Tên phân phối. Cần thiết cho `remove`                                                               |
+| `enabled`      | `true`   | có                   | `false` bỏ qua mục mà không import nó                                                               |
+| `required`     | `false`  | có (`false` trừ khi có `--required`) | `true` hủy khởi động Gateway khi mục gặp lỗi nạp                                        |
+| `config`       | `{}`     | có (`{}`)            | Cấu hình riêng trao cho `install()`. Không bao giờ bị trình quản lý ghi đè                          |
+| `table_prefix` | không    | không                | Tiền tố tên bảng mà extension sở hữu trong cơ sở dữ liệu DeerFlow. Xem [Các bảng cơ sở dữ liệu](#database-tables) |
+
+Các khóa lạ bị từ chối khi Gateway nạp cấu hình, nên lỗi gõ sai tên trường sẽ làm Gateway dừng khởi động thay vì bị bỏ qua.
+
+Trình quản lý ghi lại toàn bộ khối `plugins:` qua trình tuần tự hóa YAML, nên chú thích và định dạng **bên trong** khối sẽ không được giữ lại. Mọi thứ bên ngoài nó, bao gồm các dòng chú thích ngay dưới một khối ở cuối tệp, đều được giữ nguyên. Thao tác ghi mang tính nguyên tử (atomic): một tệp tạm được đổi tên đè lên tệp cấu hình với nguyên quyền tệp ban đầu.
+
+### Bản ghi viết tay
+
+Bạn có thể tự thêm bản ghi bằng tay, ví dụ cho một module đã import được sẵn trong môi trường. Bản ghi như vậy chỉ cần `use`. `enable`, `disable` và `list` hoạt động với nó; `remove` từ chối với lỗi `configured extension '<name>' has no managed package metadata`, vì không có gói nào để gỡ cài đặt. Thay vào đó hãy tự xóa bản ghi.
+
+Khi `install` tìm thấy một bản ghi có sẵn với cùng `use`, nó tiếp nhận bản ghi đó: điền `name` và `package`, đặt `enabled: true`, giữ nguyên giá trị `required` và `config` của bạn.
+
+### Các bảng cơ sở dữ liệu
+
+Một extension lưu trữ dữ liệu trong cơ sở dữ liệu DeerFlow dưới SQLAlchemy metadata và chuỗi migration riêng nên khai báo tiền tố tên bảng của nó trong `table_prefix`. Khi đó DeerFlow loại trừ các bảng đó khỏi `alembic revision --autogenerate`, nếu không lệnh này sẽ đề xuất xóa chúng. Tiền tố được đăng ký ngay cả khi bản ghi bị tắt, vì các bảng có thể đã tồn tại.
+
+Một tiền tố che khuất một trong các bảng của chính DeerFlow luôn hủy khởi động, bất kể `required` đặt thế nào:
+
+```text
+extension table_prefix 'runs' would hide host-owned table(s) ['runs'] from alembic autogenerate; choose a prefix that is not a prefix of any host table name
+```
+
+Giá trị rỗng `table_prefix: ""` bị từ chối; hãy bỏ qua khóa này để không khai báo tiền tố nào.
+
+## Extension bắt buộc và tùy chọn
+
+Với `required: false`, là mặc định và là thứ trình quản lý ghi ra, mọi lỗi nạp đều được ghi log và Gateway khởi động không có extension đó. Với `required: true`, lỗi tương tự ném `ExtensionLoadError` trong lúc Gateway xây dựng ứng dụng, và Gateway không khởi động.
+
+Chỉ đặt `required: true` khi bản triển khai bị sai nếu thiếu extension, ví dụ một luồng audit bắt buộc phải duy trì. Hãy lưu ý rằng một bản build hỏng sau đó, một thư viện native bị thiếu hoặc một snapshot bị xóa sẽ trở thành sự cố ngừng hoạt động cần quyền shell để sửa. `install --required` là cách duy nhất trình quản lý ghi `true`; `upgrade` và việc tiếp nhận bản ghi có sẵn giữ nguyên giá trị đang có.
+
+## Các nguồn được chấp nhận
+
+| Nguồn                                                         | Ví dụ                                                                   | Được chấp nhận |
+| ------------------------------------------------------------- | ----------------------------------------------------------------------- | -------------- |
+| Yêu cầu gói từ một index                                      | `deerflow-extension-acme==1.2.3`                                        | Có             |
+| Git công khai qua HTTPS, ghim vào một commit                  | `git+https://github.com/acme/deerflow-extension-acme.git@<commit>`      | Có             |
+| Tham chiếu HTTPS trực tiếp                                    | `https://example.com/deerflow_extension_acme-1.2.3-py3-none-any.whl`    | Có             |
+| Thư mục cục bộ (đường dẫn tuyệt đối)                          | `$HOME/src/deerflow-extension-hello`                                    | Có, dưới dạng snapshot |
+| HTTP tới `localhost`, `127.0.0.1`, hoặc `::1`                 | `http://127.0.0.1:8080/pkg.whl`                                         | Có, kèm cảnh báo nếu nó lọt vào `uv.lock` |
+| Dạng rút gọn Git SSH                                          | `git@github.com:acme/x.git`                                             | Không          |
+| URL SSH                                                       | `git+ssh://git@github.com/acme/x.git`                                   | Không          |
+| HTTP thường tới bất kỳ host nào khác                          | `http://example.com/x.whl`                                              | Không          |
+| URL có nhúng thông tin xác thực                               | `https://user:pw@example.com/x.whl`                                     | Không          |
+| URL có tham số truy vấn hoặc fragment giống thông tin xác thực | `...?token=abc`, `...#api_key=...`                                     | Không          |
+| URL `file:`, đường dẫn tương đối, wheel cục bộ hoặc tệp cục bộ khác | `file:///tmp/x`, `./pkg.whl`                                      | Không          |
+
+Các quy tắc này tồn tại vì production image được build chỉ từ bản checkout. Docker builder mặc định không chuyển tiếp thông tin xác thực SSH, không thể chạm tới tệp bên ngoài `backend/`, và không được phép để lộ bí mật nhúng trong URL nguồn đã lưu. Hãy xác thực với các index riêng tư thông qua thiết lập index và credential của chính uv, thứ mà trình quản lý giữ nguyên.
+
+### Snapshot cục bộ
+
+Thư mục cục bộ không được liên kết (link). Nó được sao chép vào `backend/extensions/sources/<tên phân phối đã chuẩn hóa>/`, nơi nằm trong Docker build context. Quá trình sao chép bỏ qua `.git`, `.venv`, `venv`, `__pycache__`, và `*.pyc`. Trình quản lý từ chối một thư mục nếu nó:
+
+- không có `pyproject.toml`, hoặc không khai báo `project.name` và **đúng một** entry point trong nhóm `deerflow.extensions`;
+- chứa symbolic link hoặc junction, hoặc bất kỳ thứ gì ngoài tệp thường và thư mục;
+- chứa tệp có vẻ là bí mật: `.env`, `.env.*`, `.npmrc`, `.pypirc`, `credentials.json`, hoặc tệp kết thúc bằng `.key`, `.pem`, `.p12`, hoặc `.pfx`;
+- đã được cài đặt rồi. Dùng `upgrade` để thay thế nó.
+
+Các kiểm tra này nhằm bắt tai nạn đóng gói. Chúng không phải trình quét mã độc.
+
+Vì snapshot là một bản sao, các chỉnh sửa trên thư mục làm việc của bạn chỉ đi vào DeerFlow qua `make extension-upgrade SOURCE=<cùng đường dẫn>` kèm theo khởi động lại.
+
+### Plugin có tài nguyên trình duyệt
+
+Một plugin khai báo `BrowserAssets` mang theo một `ui_manifest.json` và các tệp tĩnh mà nó liệt kê bên trong gói Python. [Ví dụ bookmarks](https://github.com/bytedance/deer-flow/tree/main/examples/deerflow-extension-bookmarks) đặt chúng dưới `deerflow_extension_bookmarks/static/dist/`. Với người vận hành, điều này có nghĩa là:
+
+- **Các tệp phải nằm trong thứ được cài đặt.** Thư mục cục bộ được chụp snapshot nguyên trạng, nên hãy build mọi bundle JavaScript trước khi `install` hoặc `upgrade`: trình quản lý chạy build backend của Python, không chạy build JavaScript. Với nguồn index hoặc Git, các tệp phải nằm sẵn trong wheel đã build.
+- **Các quy tắc snapshot vẫn áp dụng.** Thư mục cục bộ chứa symlink hoặc tệp giống bí mật sẽ bị trình quản lý từ chối trước khi Gateway kịp đọc manifest.
+- **Gateway đọc các tệp một lần**, khi `install()` đăng ký plugin lúc khởi động, và phục vụ chúng từ bộ nhớ dưới một revision dẫn xuất từ nội dung. Thay đổi tài nguyên cần `upgrade` và khởi động lại, như mọi thay đổi mã nguồn khác. Trình duyệt có thể giữ mã đã cache từ revision trước cho đến khi trang được tải lại.
+- **Các tệp được liệt kê có thể đọc bởi mọi người dùng đã đăng nhập**, bao gồm cả source map, ngay cả khi plugin đang tắt. Đừng đóng gói mã nguồn riêng tư hay bí mật trong manifest.
+- Triển khai Gateway và frontend từ cùng một bản phát hành. Frontend cũ hơn không hiểu cơ chế `assets-v1`.
+
+Các lỗi manifest được liệt kê trong [Xử lý sự cố](/docs/harness/extensions/troubleshooting).
+
+## Nâng cấp
+
+`upgrade` thay thế nguồn của một extension đã được cài đặt và giữ nguyên bản ghi của nó: `config`, `required`, và `enabled` giữ nguyên.
+
+- Thư mục cục bộ phải đã có sẵn một snapshot. Snapshot cũ được cất sang một bên và khôi phục lại nếu nâng cấp thất bại.
+- Yêu cầu gói phải nêu tên một phân phối đã có trong nhóm `extensions`, ví dụ `deerflow-extension-acme==1.3.0`.
+- URL Git phải trỏ tới một repository đã được ghim trong nhóm; truyền vào commit mới.
+
+Bất kỳ trường hợp nào khác sẽ lỗi với `... is not installed; use install`. Phiên bản mới phải giữ nguyên đích entry-point (`use`). Nếu đích đã đổi, hãy gỡ bỏ extension và cài đặt lại.
+
+## Một lần cài đặt thay đổi những gì
+
+1. Kiểm tra hợp lệ nguồn và tệp cấu hình.
+2. Kiểm tra `uv --version` từ 0.8.0 trở lên.
+3. Với thư mục cục bộ, sao chép snapshot.
+4. Chạy `uv add --project backend --group extensions --no-workspace --no-sync -- <source>`, cập nhật danh sách `extensions` dưới `[dependency-groups]` trong `backend/pyproject.toml` và `backend/uv.lock`.
+5. Kiểm tra (audit) lock mới (xem bên dưới).
+6. Chạy `uv sync --project backend --all-packages --locked`, cộng với các extra tùy chọn giống như khởi động bình thường tự nhận diện từ cấu hình.
+7. Tìm đúng một entry point `deerflow.extensions` của gói trong môi trường đã đồng bộ và kiểm tra rằng nó nạp được và gọi được (callable).
+8. Ghi bản ghi `plugins:`. Đây là bước cuối cùng, nên lỗi trước bước này không bao giờ chạm tới cấu hình.
+
+`remove` hoạt động theo chiều ngược lại: nó hủy kích hoạt bản ghi trước, rồi chạy `uv remove --group extensions`, kiểm tra lock, chuyển snapshot sang một bên, và đồng bộ. Nếu một bản ghi khác dùng chung `package`, `remove` chỉ xóa bản ghi khớp và giữ nguyên gói đã cài.
+
+Mọi lệnh gọi `uv` đều ghim dự án backend và loại bỏ các biến môi trường có thể chuyển hướng nó, bao gồm `UV_PROJECT`, `UV_PYTHON`, `UV_FROZEN`, `UV_NO_SYNC`, `UV_PROJECT_ENVIRONMENT`, và `UV_INSECURE_HOST`. Các thiết lập index, proxy, cache và credential-provider vẫn khả dụng.
+
+### Rollback
+
+Một lần `install`, `upgrade` hoặc `remove` thất bại sẽ khôi phục `backend/pyproject.toml`, `backend/uv.lock`, thư mục snapshot, và (đối với `remove`) tệp cấu hình, sau đó đồng bộ lại môi trường cho khớp với các tệp đã khôi phục. Nếu bước đồng bộ khôi phục đó cũng thất bại, lỗi sẽ báo cáo cả hai lỗi (`extension operation failed and the restored environment could not be synchronized; original failure: ...`). Nếu thao tác bị ngắt (Ctrl+C), các tệp được khôi phục nhưng bước đồng bộ khôi phục bị bỏ qua; lần đồng bộ khóa tiếp theo lúc khởi động sẽ đối soát lại môi trường.
+
+Quá trình khôi phục không bao giờ ghi đè chỉnh sửa của người khác. Nếu một tệp phụ thuộc hoặc cấu hình thay đổi trong khi thao tác đang chạy, trình quản lý giữ nguyên chỉnh sửa đồng thời đó và thất bại với `... recovery preserved a concurrent dependency-file edit` (hoặc `concurrent config edit`). Một lệnh `remove` bị ngắt theo cách này sẽ để lại extension ở trạng thái đã hủy kích hoạt.
+
+### Khóa (Locking)
+
+Mọi lệnh ghi cho một bản checkout đều giữ khóa độc quyền trên `.deer-flow/extension-manager.lock` tại thư mục gốc checkout, nên hai người vận hành hoặc hai job CI không thể cài đặt xen kẽ nhau. Lệnh thứ hai sẽ chờ cho đến khi lệnh thứ nhất xong. `list` không lấy khóa.
+
+### Kiểm tra Lock
+
+Một nguồn vượt qua kiểm tra hợp lệ vẫn có thể phân giải tới thứ mà quá trình build image không thể tái lập, ví dụ khi `UV_FIND_LINKS` trỏ uv tới một wheelhouse cục bộ. Sau mỗi `uv add` và `uv remove`, trình quản lý quét `uv.lock`. Bất kỳ đường dẫn tuyệt đối, URL `file:`, hoặc đường dẫn tương đối nào nằm ngoài dự án backend, các thành viên workspace của nó và `extensions/sources/` sẽ làm thất bại toàn bộ thao tác với `uv.lock contains a local dependency source outside the backend Docker build context` và rollback. Một URL loopback chỉ tạo ra cảnh báo, `uv.lock records a loopback dependency source the backend Docker build cannot reach`, vì đó là nguồn bạn chủ đích gõ vào. Nó vẫn sẽ không phân giải được bên trong image builder.
+
+## Triển khai
+
+### Phát triển cục bộ
+
+`make dev`, `make install`, và `cd backend && make dev` đều dùng `uv sync --locked` hoặc `uv run --locked`, nên chúng cài đặt chính xác những gì `backend/uv.lock` ghi nhận, bao gồm nhóm `extensions`, vốn là nhóm mặc định. Chúng có thể tải xuống các artifact đã khóa bị thiếu ở cục bộ, và không bao giờ phân giải lại phụ thuộc.
+
+### Docker
+
+Backend image được build từ thư mục `backend/` của checkout, bao gồm `pyproject.toml`, `uv.lock`, và `extensions/sources/`, với `uv sync --locked`. Các container khởi chạy Gateway bằng `uv run --no-sync`, nên **một production container không bao giờ cài đặt extension lúc khởi động**. Sau mọi thay đổi đối với tập extension đã cài, hãy build lại:
+
+```bash
+make up
+```
+
+Commit `backend/pyproject.toml`, `backend/uv.lock`, và `backend/extensions/sources/` vào nhánh bạn dùng để build image, và giữ các bản ghi `plugins:` tương ứng trong tệp `config.yaml` mà bản triển khai mount vào.
+
+Container phát triển (`make docker-start`) chạy `uv sync --locked --all-packages` lúc khởi động. Nếu thất bại, nó tạo lại `.venv` và thử lại một lần nữa, vẫn với `--locked`. Lần thất bại thứ hai sẽ dừng container với:
+
+```text
+[startup] uv sync --locked failed again after recreating .venv.
+[startup] backend/uv.lock does not match backend/pyproject.toml, or a locked artifact is unreachable.
+```
+
+### Helm
+
+Chart không tự cài đặt extension. Hãy build Gateway image từ một bản checkout đã cài đặt extension như trên, và thêm các bản ghi `plugins:` vào giá trị `config` mà chart kết xuất thành `config.yaml`. Giá trị `extensionsConfig` của chart kết xuất ra `extensions_config.json`, nơi chứa MCP server và skill; `plugins:` đặt ở đó sẽ bị bỏ qua.
+
+### Phiên bản uv
+
+Trình quản lý cần uv 0.8.0 trở lên (`extension installation requires uv 0.8.0 or newer`). Production ghim một phiên bản chính xác: đối số build `UV_IMAGE` trong `backend/Dockerfile` (hiện là `ghcr.io/astral-sh/uv:0.11.1`). Các tệp compose và CI dùng cùng phiên bản này, và `backend/tests/test_ci_uv_version_pin.py` giữ chúng đồng bộ. Hãy dùng cùng phiên bản uv ở cục bộ khi bạn cài đặt hoặc nâng cấp extension: một bản uv mới hơn có thể ghi ra `uv.lock` mà bản uv đã ghim trong image không đọc được.
+
+## Khôi phục khi một extension bắt buộc chặn khởi động
+
+<Callout type="warning">
+  Một extension có `required: true` bị lỗi nạp sẽ làm dừng Gateway với
+  `ExtensionLoadError: required extension <use> failed to load` (hoặc
+  `... failed to install`, `... declares incompatible api ...`). Giao diện web
+  sẽ không khả dụng cho đến khi bạn sửa từ shell.
+</Callout>
+
+1. Đọc dòng lỗi được ghi ngay trước đó: `Extension <use>: <reason>`. Nó nêu rõ nguyên nhân.
+2. Cho phép Gateway khởi động không có extension đó. Hoặc tắt nó:
+
+   ```bash
+   make extension-disable NAME=<name>
+   ```
+
+   hoặc sửa bản ghi trong `config.yaml` và đặt `required: false`, giúp nó vẫn nạp khi hoạt động và bỏ qua khi lỗi. Các wrapper quản lý chạy không cần nhóm phụ thuộc `extensions`, nên chúng vẫn hoạt động ngay cả khi chính gói của extension bị hỏng.
+3. Khởi động lại Gateway, sửa nguyên nhân (ví dụ `make extension-upgrade SOURCE=...`), bật lại và khởi động lại lần nữa.
+
+Một xung đột `table_prefix` hủy khởi động bất kể `required`; hãy đổi hoặc xóa tiền tố đó.

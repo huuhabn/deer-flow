@@ -1,0 +1,74 @@
+---
+title: Làm việc với Memory
+description: Hướng dẫn này chỉ cho bạn cách bật và sử dụng hệ thống memory của DeerFlow để agent ghi nhớ các thông tin quan trọng về bạn qua nhiều phiên làm việc.
+---
+
+import { Callout } from "nextra/components";
+
+# Làm việc với Memory
+
+Hướng dẫn này chỉ cho bạn cách bật và sử dụng hệ thống memory của DeerFlow để agent ghi nhớ các thông tin quan trọng về bạn qua nhiều phiên làm việc.
+
+## Bật memory
+
+Trong `config.yaml`:
+
+```yaml
+memory:
+  enabled: true
+  mode: middleware
+  injection_enabled: true
+  max_injection_tokens: 2000
+  debounce_seconds: 30
+```
+
+## Cách memory hoạt động
+
+Mặc định, memory hoạt động tự động thông qua `MemoryMiddleware`:
+
+1. **Cuộc hội thoại đầu tiên**: cho agent biết về sở thích, dự án hoặc bối cảnh của bạn.
+2. **Tự động học hỏi**: agent trích xuất và lưu lại các thông tin quan trọng ở chế độ nền.
+3. **Các cuộc hội thoại sau**: các thông tin memory được tự động chèn vào system prompt — agent không cần bạn lặp lại ngữ cảnh.
+
+DeerFlow cũng có tùy chọn thử nghiệm `mode: tool`. Ở chế độ tool, agent nhận được các tool `memory_search`, `memory_get`, `memory_add`, `memory_update` và `memory_delete` và tự quyết định khi nào gọi chúng. Dùng `memory_get(fact_id)` để đọc lại một thông tin đã biết ID, hoặc `memory_search` khi chưa biết ID. Hãy giữ `mode: middleware` trừ khi bạn chủ đích muốn đánh giá hành vi memory do model tự điều khiển.
+
+## Ví dụ
+
+**Cuộc hội thoại đầu tiên:**
+
+```
+I am a Python backend developer primarily using FastAPI and PostgreSQL.
+My team follows PEP 8 and prefers type annotations everywhere.
+Please remember this for future code suggestions.
+```
+
+**Cuộc hội thoại sau** (không cần lặp lại bối cảnh):
+
+```
+Help me write a user authentication module
+```
+
+Agent sẽ tự động tạo mã nguồn theo phong cách FastAPI kèm đầy đủ type annotation.
+
+## Kiểm tra memory
+
+Memory được lưu trong `backend/.deer-flow/memory.json`:
+
+```bash
+cat backend/.deer-flow/memory.json
+```
+
+## Memory theo từng agent
+
+Khi một custom agent đang hoạt động, nó duy trì tệp memory riêng tại:
+
+```
+backend/.deer-flow/agents/{agent_name}/memory.json
+```
+
+Điều này giữ cho kiến thức đã học của mỗi agent tách biệt với nhau.
+
+## Bước tiếp theo
+
+- [Triển khai DeerFlow của riêng bạn](/docs/tutorials/deploy-your-own-deerflow)
+- [Tham chiếu hệ thống Memory](/docs/harness/memory)

@@ -1,0 +1,140 @@
+---
+title: Tiếp tục và Khôi phục
+description: Chế độ delta không thể fork một thread đúng cách — một lần đọc delta bị fork sẽ chạy lại các writes của nhánh bị bỏ rơi. Cách DeerFlow tuyến tính hóa một thao tác tiếp tục checkpoint lên head hiện tại thay thế, khi nào việc viết lại là no-op, cách nó đóng an toàn (fail closed) và những gì thao tác khôi phục (rollback) chụp lại trước tiên.
+---
+
+import { Callout } from "nextra/components";
+
+# Tiếp tục và Khôi phục
+
+Tiếp tục (resume) từ một checkpoint cũ hơn là một thao tác fork. Trong chế độ `full`, đó là một thao tác bình thường, được định nghĩa rõ ràng. Trong chế độ `delta`, nó tạo ra một kết quả đọc sai thay vì một lỗi — không có gì từ chối fork: LangGraph lưu nhánh con thứ hai, và cổng tiền-ghi của chế độ delta trả về trước bất kỳ kiểm tra tương thích nào — vì vậy DeerFlow viết lại fork thành một ghi nhận tuyến tính trên head hiện tại trước khi phiên chạy bắt đầu. Chương này trình bày phép viết lại đó, chế độ lỗi của nó, điểm khôi phục (rollback point) được chụp xung quanh nó, đường dẫn ghi mà nó không bao phủ và cách nén ngữ cảnh thủ công ghi trạng thái trong cùng chế độ.
+
+## Tại sao một lần chạy delta không thể fork đúng cách
+
+Một delta checkpoint không lưu giá trị kênh đầy đủ, nên trạng thái của nó được tái tạo bằng cách chạy lại các writes tổ tiên. Quá trình duyệt đó thu thập **mọi** mục `pending_writes` được lưu trên mỗi tổ tiên nằm trên đường đi đến checkpoint đích — và một cha dùng chung cũng mang các writes của nhánh con anh em (sibling child) đã bị bỏ rơi.
+
+```
+            ┌─ C1   nhánh anh em bị bỏ rơi; writes của nó nằm dưới P
+P (dùng chung) ─┤
+            └─ C2   head hiện tại
+```
+
+Tiếp tục từ `P` có nghĩa là "bắt đầu lại từ trạng thái của P". Nhưng các writes của `C1` vẫn được lưu dưới `P`, nên quá trình duyệt chạy lại chúng vào fork mới: phiên chạy bắt đầu từ một danh sách thông điệp vẫn chứa câu trả lời lẽ ra nó phải thay thế.
+
+| Chế độ | Nội dung checkpoint | Hành vi fork |
+| --- | --- | --- |
+| `full` | `channel_values` đầy đủ, bao gồm toàn bộ danh sách `messages` | Fork tái tạo chính xác; ngữ nghĩa phân nhánh của LangGraph áp dụng nguyên vẹn |
+| `delta` | Một sentinel `_DeltaSnapshot` cộng với các hàng writes theo từng bước | Một cha dùng chung chạy lại các writes của nhánh anh em bị bỏ rơi vào fork |
+
+DeerFlow đã tái hiện lỗi này trên Postgres, SQLite và in-memory saver. Triệu chứng người dùng thấy là **DeerFlow #4458**: tạo lại (regenerate) trong một thread đã phân nhánh làm thông điệp trợ lý cũ xuất hiện trở lại bên cạnh thông điệp mới sau khi tải lại trang.
+
+Upstream cũng theo dõi cùng lỗi này. PR **#8548** ("don't replay an abandoned branch into a `DeltaChannel` fork") sửa lỗi upstream **#8443** và vẫn đang mở; trong khi nó chưa được hợp nhất, phép tuyến tính hóa cục bộ dưới đây không thể bị gỡ bỏ.
+
+### Fork được chấp nhận, không bị từ chối
+
+Không có gì trong stack từ chối một delta fork, nên "không thể fork" chỉ mô tả thao tác đọc, không bao giờ là thao tác ghi. `aupdate_state` đối với một checkpoint cũ hơn — hoặc một phiên chạy được tiếp tục từ một checkpoint cũ hơn — sẽ tạo ra một nhánh con thứ hai của checkpoint đó mà không có lỗi: không có saver nào kiểm tra nhánh anh em đang tồn tại, và `ensure_checkpoint_mode_compatible` trả về ngay lập tức khi chế độ tiến trình là `delta`. Chi phí phải trả nằm ở bước tái tạo thay thế.
+
+Hai hệ quả kéo theo:
+
+- **Thao tác tiếp tục (resume) là phần nửa được DeerFlow bao phủ.** Các đường dẫn chạy thực hiện tuyến tính hóa nó, nên Gateway và embedded client không bao giờ tạo ra fork này khi resume hoặc rollback.
+- **Thao tác cập nhật trạng thái (state update) không được bao phủ.** `POST /api/threads/{thread_id}/state` chuyển tiếp thẳng `checkpoint_id` do client cung cấp vào thao tác ghi của accessor, và accessor đột biến được dùng khi chuẩn bị `POST .../branches` cũng chấp nhận cùng bộ chọn đó. Không có gì tuyến tính hóa nó, nên ghi nhận được lưu dưới checkpoint cũ hơn đó — cha dùng chung — và gia nhập tập writes mà mọi nhánh con khác của cha đó đều duyệt qua. Các kênh reducer như `messages` được ghi bằng `Overwrite`, thay thế giá trị đã tích lũy và do đó che đi các writes khác của cha cho nhánh mới; trường hợp tổng quát được theo dõi ở upstream dưới mã lỗi **#8551** ("`update_state` against an older checkpoint writes into the branch it forked away from"), vẫn đang mở. Cho đến khi nó được khắc phục, đừng chọn một `checkpoint_id` cũ hơn trên một delta thread; hãy cập nhật head thay thế.
+
+## Phép tuyến tính hóa làm gì
+
+Thay vì tự triển khai lại quyền sở hữu write-to-child — vốn thuộc về hợp đồng `get_delta_channel_history` của saver — DeerFlow biểu diễn một thao tác resume đúng như ý nghĩa thực sự của nó:
+
+1. Tái tạo trạng thái của checkpoint đã chọn thông qua `CheckpointStateAccessor`.
+2. Ghi trạng thái đó với **ngữ nghĩa thay thế (replace semantics)** lên **head hiện tại**. Head không có nhánh con nào khác, nên không có writes của nhánh anh em nào có thể bị chạy lại vào nó.
+3. Cho phép phiên chạy tiếp tục tuyến tính từ head đã được viết lại.
+
+Lượt bị bỏ rơi vẫn nằm trong lịch sử checkpoint như tổ tiên của head đã viết lại; nó không bị xóa.
+
+### Các bất biến
+
+| Bất biến | Hành vi |
+| --- | --- |
+| Mọi kênh đã tái tạo đều được khôi phục | Bản thay thế được dựng từ các giá trị đã tái tạo của checkpoint được chọn |
+| Các kênh chỉ có trên head bị đặt lại, không kế thừa | Một kênh chỉ tồn tại trên head mới hơn sẽ đặt lại về mặc định schema của nó (ví dụ `[]` hoặc `{}`), hoặc về `None` khi kênh không có mặc định khởi tạo được. LangGraph không có cập nhật công khai "unset channel", nên đây là cách tương đương gần nhất |
+| Các kênh reducer thay thế thay vì hợp nhất | Thao tác ghi toàn bộ trạng thái bọc mọi kênh reducer — kênh `messages` delta và các kênh `BinaryOperatorAggregate` cổ điển như nhau — trong `Overwrite`. Các kênh reducer yêu cầu lớp bọc đó cho các ghi nhận kiểu thay thế ở **bất kỳ** chế độ nào; nếu không có nó, bản thay thế sẽ bị hợp nhất vào giá trị đã tổng hợp sẵn |
+| Các kênh middleware được bao phủ | Thao tác ghi đi qua schema *hiệu lực* của thread, nên các kênh đóng góp bởi middleware tùy chỉnh được bao gồm. Bản dự phòng `ThreadState` cơ sở không biết chúng, và các ghi nhận vào kênh không xác định sẽ bị loại bỏ âm thầm |
+| Ràng buộc agent được bảo toàn | Metadata ràng buộc agent do server tạo của checkpoint được chọn được sao chép lên head đã viết lại |
+| Bộ chọn bị tiêu thụ | Sau đó `checkpoint_id` và `checkpoint_map` được lấy ra khỏi `configurable`, và `RunnableConfig` ban đầu của phiên chạy được dựng lại để quá trình stream bắt đầu từ head đã viết lại |
+
+## Khi nào phép viết lại là no-op
+
+Hàm trợ giúp trả về `None` — giữ nguyên hoàn toàn một lần chạy bình thường — khi bất kỳ điều kiện nào sau đây đúng:
+
+| Điều kiện | Lý do |
+| --- | --- |
+| Chế độ `full` | Các checkpoint full mang đầy đủ giá trị kênh, nên fork tái tạo chính xác và ngữ nghĩa phân nhánh của LangGraph được giữ nguyên |
+| Không có checkpointer | Không có gì được lưu trữ bền vững để viết lại |
+| `configurable` không phải dict | Không có bộ chọn nào để diễn giải |
+| Thiếu hoặc `checkpoint_id` không phải chuỗi | Không có đích resume nào được chọn |
+| `checkpoint_ns` khác rỗng | Các namespace subgraph có dòng dõi riêng, và Gateway chỉ chọn các checkpoint gốc |
+| Bộ chọn đã trỏ đúng vào head | Chọn head vốn đã tuyến tính — chưa thể có nhánh anh em nào tồn tại |
+
+## Hành vi đóng an toàn (fail-closed)
+
+Phép tuyến tính hóa không bao giờ suy giảm thành "cứ fork đại đi". Lỗi được lan truyền ra ngoài, bởi vì việc âm thầm rơi về fork sẽ lưu trữ bền vững lịch sử bị hỏng mà đoạn mã này sinh ra để ngăn chặn.
+
+| Lỗi | Văn bản lỗi |
+| --- | --- |
+| Không thể tái tạo trạng thái resume | `Run {run_id} could not materialize resume checkpoint {checkpoint_id}` |
+| Không thể kiểm tra schema trạng thái cho bản thay thế | `Run {run_id} could not inspect the state schema for {operation}` |
+
+Cả hai đều là `RuntimeError` được ném ra trước bất kỳ thao tác ghi nào, nên phiên chạy thất bại thay vì lưu trữ một bản thay thế dở dang.
+
+<Callout type="warning">
+  Chế độ delta cũng không có đường dẫn đọc suy giảm trong Gateway. Khi agent
+  factory không khả dụng, chế độ `full` rơi về thao tác đọc checkpointer thô,
+  nhưng chế độ delta ném lại lỗi: quá trình tái tạo cần bảng kênh của graph,
+  nên đường dẫn dự phòng chỉ có thể trả về các sentinel.
+</Callout>
+
+## Khôi phục (Rollback)
+
+Một phiên chạy bị hủy sẽ khôi phục lại trạng thái trước khi chạy. Thao tác rollback ở chế độ delta gặp cùng vấn đề quyền sở hữu ghi nhận như thao tác resume: cha được chụp lại giờ đây mang các writes từ nhánh anh em bị hủy, nên việc khôi phục bằng cách fork cha đó sẽ chạy lại chúng. Do đó, delta rollback khôi phục **tuyến tính trên head hiện tại**; chế độ `full` giữ nguyên việc fork, nơi mọi kênh kế thừa từ cha.
+
+### Những gì được chụp lại
+
+| Mục được chụp | Cách thức | Ghi chú |
+| --- | --- | --- |
+| Snapshot đã tái tạo | Qua `CheckpointStateAccessor` | Các blob checkpoint thô không thể tái tạo các thông điệp delta — delta checkpoint lược bỏ giá trị đã tái tạo — nên snapshot đã tái tạo là nguồn duy nhất cho chúng |
+| `pending_writes` thô | Qua `aget_tuple` | Tuple thô vẫn hợp lệ cho metadata cấp tuple và các writes đang thực thi |
+| `state_values` | Sao chép sâu mọi kênh không phải `messages` | Chỉ được chụp **trong chế độ delta**; trong chế độ full, fork kế thừa các kênh đó từ cha của nó |
+| Metadata | Từ snapshot đã tái tạo | Được khôi phục cùng với các giá trị |
+
+Nếu việc chụp thất bại, phiên chạy được đánh dấu `snapshot_capture_failed` và rollback bị vô hiệu hóa — việc khôi phục một lịch sử rỗng hoặc từng phần sẽ âm thầm cắt cụt thread. Nếu thread chưa có checkpoint nào cả, rollback sẽ đi theo đường dẫn đặt lại `adelete_thread`.
+
+### Thứ tự thực hiện và khóa thread
+
+Điểm khôi phục trước khi chạy được chụp **trước** phép viết lại resume. Thứ tự đó là thứ giúp thao tác hủy-kèm-khôi-phục khôi phục lại đúng head thực sự trước khi chạy thay vì trạng thái mà phép tuyến tính hóa vừa ghi.
+
+Cả hai bước chạy bên trong `_checkpoint_thread_lock(thread_id)`, giúp tuần tự hóa các đột biến checkpoint cho một thread mà không chặn các lệnh goal. Khóa này không tái nhập (non-reentrant) và không được lấy lại bên trong hàm trợ giúp. Một phiên chạy thành công trước đó có thể vẫn đang lưu trữ metadata thời lượng sau khi slot tiếp nhận của nó được giải phóng, nên việc dùng chung khóa biến thao tác chụp và viết lại thành một chuỗi đọc/ghi không bị gián đoạn đối với head.
+
+## Nén thủ công (Manual compaction)
+
+Nén ngữ cảnh thay thế danh sách thông điệp của một thread bằng một bản tóm tắt. Trong chế độ delta, kênh `messages` là chỉ nối thêm (append-only), nên việc thay thế chỉ có hiệu lực khi được bọc:
+
+```python
+updated_config = await accessor.aupdate(
+    update_config,
+    {
+        "messages": Overwrite(list(result.preserved_messages)),
+        "summary_text": result.summary_text,
+        "task_history": result.task_history,
+    },
+    as_node="manual_compaction",
+)
+```
+
+Thao tác ghi đi qua accessor — nó cần một `checkpoint_id` đã được tái tạo — và `Overwrite` là thứ giúp thao tác thay thế vượt qua được append reducer của kênh delta; một danh sách không được bọc sẽ nối thêm vào lịch sử thay vì thay thế nó. Quy tắc tương tự áp dụng cho các kênh reducer trong chế độ full.
+
+Các lỗi nén giữ nguyên bề mặt hiện có: lỗi tạo bản tóm tắt ném ra `ContextCompactionFailed("summary generation failed")` và trở thành HTTP 500 `Failed to compact thread context.`; công tắc nén bị tắt trả về 409 `Context compaction is disabled.`
+
+## Xem thêm
+
+- [Chế độ kênh](/docs/harness/checkpoints/modes) — cổng chế độ đóng an toàn mà một thao tác resume chéo chế độ chạm phải trước tiên.
+- [Tần suất Snapshot](/docs/harness/checkpoints/cadence) — nơi các blob `_DeltaSnapshot` đến từ và tại sao độ sâu chạy lại bị giới hạn.
+- [Bộ nhớ đệm lịch sử](/docs/harness/checkpoints/history-cache) — lập luận bất biến của chuỗi tổ tiên giúp các lịch sử delta được cache an toàn.
+- [Khắc phục sự cố](/docs/harness/checkpoints/troubleshooting) — triệu chứng "câu trả lời cũ xuất hiện trở lại" và các dấu hiệu lỗi chế độ delta khác.

@@ -1,0 +1,64 @@
+---
+title: Bắt đầu nhanh
+description: Lần ủy thác đầu tiên của bạn trong năm phút. Bật subagent, gửi một tác vụ chia tách tốt, đọc thẻ tác vụ và nắm rõ điều gì xảy ra khi bạn nhấn dừng.
+---
+
+import { Callout, Steps } from "nextra/components";
+
+# Bắt đầu nhanh
+
+Chương này dành cho những người sử dụng DeerFlow qua giao diện web. Sau khi đọc xong, bạn sẽ biết cách cho phép Lead Agent sử dụng subagent, cách đọc thẻ tác vụ (task card) và kết quả đi về đâu.
+
+## Điều kiện tiên quyết
+
+- DeerFlow đã được cấu hình theo [Bắt đầu nhanh](/docs/application/quick-start) và bạn có thể chat bình thường. Phần `subagents:` trong `config.yaml` có thể để trống; các giá trị mặc định tích hợp sẵn hoạt động bình thường.
+- Sử dụng một sandbox provider cô lập để bật subagent `bash`.
+
+<Steps>
+
+### Bật subagent
+
+Chọn **Ultra** trong bộ chọn chế độ ở khung nhập liệu. Giao diện mô tả chế độ này là "Pro mode with subagents to divide work". Chế độ Ultra đặt `subagent_enabled` thành `true` trong ngữ cảnh request, bật chế độ lập kế hoạch (plan mode) và đặt mức nỗ lực suy luận (reasoning effort) mặc định là cao. Ở các chế độ Flash, Thinking và Pro, Lead Agent không nhìn thấy công cụ `task`.
+
+Nếu bạn đang trò chuyện với một Custom Agent, tùy chọn **Subagent access** trong phần cài đặt của agent đó có thể thu hẹp hoặc tắt hoàn toàn quyền ủy thác. Xem [Danh mục Subagent](/docs/harness/subagents/catalog).
+
+### Gửi một tác vụ chia tách tốt
+
+Ủy thác nhiều hơn không đồng nghĩa với tốt hơn. Lead Agent mặc định thực thi trực tiếp và chỉ ủy thác khi việc chạy song song, năng lực chuyên môn hoặc cô lập ngữ cảnh mang lại lợi ích ròng rõ rệt. Một ví dụ phù hợp:
+
+> Research the pricing changes at companies A, B, and C over the last year, write one paragraph of conclusions for each, then combine them into a comparison table.
+
+Ba cuộc điều tra này độc lập nhau, có thể chạy song song, và lịch sử duyệt web của chúng không cần làm nhiễu cuộc hội thoại chính.
+
+### Đọc thẻ tác vụ
+
+Mỗi lệnh gọi `task` hiển thị trong cuộc hội thoại dưới dạng một thẻ tác vụ con (subtask card):
+
+- **Biểu tượng trạng thái**: vòng xoay khi đang chạy, dấu tích khi hoàn thành, dấu X đỏ khi thất bại. Các lượt chạy bị hủy, quá thời gian (timed-out) và quá thời gian polling (polling-timed-out) đều hiển thị là thất bại.
+- **Nhãn model và tổng token**: model mà subagent thực sự đã sử dụng và tổng số token tích lũy của nó. Bộ đếm token cập nhật sau mỗi lần gọi model hoàn tất của subagent và bị ẩn khi `token_usage.enabled` là `false`.
+- **Dòng thời gian từng bước**: mở rộng thẻ để xem từng bước, với phần suy luận của trợ lý xen kẽ các lệnh gọi công cụ. Sau khi tải lại trang, các bước được điền lại từ các sự kiện lượt chạy (run events), nên không bị mất dữ liệu.
+- **Kết quả**: thẻ hiển thị báo cáo cuối cùng khi hoàn thành, hoặc một dòng lỗi màu đỏ khi thất bại.
+
+### Cách kết quả đến tay Lead Agent
+
+Báo cáo cuối cùng của subagent trả về dưới dạng kết quả công cụ bắt đầu bằng `Task Succeeded. Result:`. Nếu có gắn tiêu chí nghiệm thu, phần `Acceptance checklist` sẽ theo sau. Lead Agent tiếp tục từ đó và tổng hợp câu trả lời cuối cùng.
+
+Báo cáo là **tự báo cáo (self-report)** của subagent. Runtime đối chiếu các biên nhận mà nó trích dẫn và đánh dấu các phần chưa được xác minh trong sổ cái ủy thác, từ đó Lead Agent quyết định có cần kiểm tra lại hay không. Xem [Kết quả và Nghiệm thu](/docs/harness/subagents/results).
+
+### Dừng tác vụ
+
+Nhấn dừng khi một subagent đang chạy sẽ gửi cho nó yêu cầu hủy. Thẻ chuyển sang trạng thái thất bại vì không có kết quả công cụ nào trả về, và mục trong sổ cái được đánh dấu `cancelled` khi lượt chạy tiếp theo bắt đầu, nhờ vậy Lead Agent không còn bị nhắc rằng tác vụ "đã được ủy thác, không lặp lại".
+
+</Steps>
+
+<Callout type="tip">
+  Subagent không thể hỏi lại bạn: nó không có quyền dùng `ask_clarification`.
+  Hãy đưa các ràng buộc, đường dẫn và đầu ra kỳ vọng vào yêu cầu của bạn gửi
+  cho Lead Agent để nó truyền tiếp xuống.
+</Callout>
+
+## Bước tiếp theo
+
+- Để xem những subagent nào tồn tại và cách tự thêm subagent của riêng bạn, hãy đọc [Danh mục Subagent](/docs/harness/subagents/catalog).
+- Để cung cấp cho subagent cuộc hội thoại cha làm ngữ cảnh nền, hoặc gắn tiêu chí nghiệm thu kiểm tra tự động, hãy đọc [Ủy thác công việc](/docs/harness/subagents/delegation).
+- Nếu subagent chạy quá lâu hoặc tốn quá nhiều chi phí, hãy đọc [Giới hạn, Ngân sách và Năng lực](/docs/harness/subagents/limits).

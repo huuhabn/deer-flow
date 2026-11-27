@@ -1,0 +1,67 @@
+---
+title: DeerFlow App
+description: DeerFlow App là bản triển khai tham chiếu cho thấy trải nghiệm DeerFlow ở môi trường production trông như thế nào. Nó kết hợp runtime Harness, workspace hội thoại trên nền web, API gateway và reverse proxy thành một hệ thống có thể triển khai thống nhất.
+---
+
+import { Callout } from "nextra/components";
+
+# DeerFlow App
+
+<Callout type="info" emoji="🚀">
+  DeerFlow App là một ứng dụng Super Agent hoàn chỉnh được xây dựng trên nền tảng
+  DeerFlow Harness. Nó đóng gói các năng lực của runtime thành một sản phẩm sẵn
+  sàng triển khai với giao diện web, API gateway và các công cụ vận hành.
+</Callout>
+
+DeerFlow App là bản triển khai tham chiếu cho thấy trải nghiệm DeerFlow ở môi trường production trông như thế nào. Nó kết hợp runtime Harness, workspace hội thoại trên nền web, API gateway và reverse proxy thành một hệ thống có thể triển khai thống nhất.
+
+## Những gì App cung cấp
+
+| Tính năng               | Mô tả                                                                                                           |
+| ----------------------- | --------------------------------------------------------------------------------------------------------------- |
+| **Web workspace**       | Giao diện hội thoại trên trình duyệt hỗ trợ thread, artifact, tải tệp lên và chọn skill                         |
+| **Custom agents**       | Tạo và quản lý các agent có tên riêng với model, skill và bộ công cụ khác nhau                                  |
+| **Thread management**   | Các thread hội thoại bền vững với cơ chế checkpoint và lưu trữ lịch sử                                          |
+| **Streaming responses** | Truyền token theo thời gian thực kèm hiển thị các bước suy nghĩ và lời gọi công cụ                              |
+| **Artifact viewer**     | Xem trước và tải xuống trực tiếp trên trình duyệt các tệp và kết quả đầu ra do agent tạo                        |
+| **Extensions UI**       | Bật/tắt các MCP server và skill mà không cần chỉnh sửa tệp cấu hình                                             |
+| **Gateway API**         | REST API dựa trên FastAPI tích hợp sẵn agent runtime tương thích LangGraph                                      |
+
+## Kiến trúc
+
+DeerFlow App chạy phía sau một reverse proxy nginx duy nhất:
+
+```
+                ┌──────────────────┐
+     Browser → │  nginx :2026      │
+                └──────────────────┘
+                  │          │
+         ┌────────┘          └────────┐
+         ▼                            ▼
+┌──────────────────┐       ┌──────────────────────┐
+│  Frontend :3000  │       │  Gateway API :8001    │
+│  (Next.js)       │       │  (FastAPI)            │
+└──────────────────┘       └──────────────────────┘
+```
+
+- **nginx**: định tuyến request — `/api/*` và `/api/langgraph/*` tới Gateway, và tất cả các request còn lại tới frontend.
+- **Frontend** (Next.js + React): giao diện người dùng trên trình duyệt. Giao tiếp với Gateway.
+- **Gateway** (FastAPI): xử lý các tác vụ API và runtime tương thích LangGraph được nhúng sẵn để quản lý trạng thái thread, thực thi agent và streaming.
+
+## Công nghệ sử dụng
+
+| Lớp               | Công nghệ                                                            |
+| ----------------- | -------------------------------------------------------------------- |
+| Frontend          | Next.js 16, React 19, TypeScript, pnpm                               |
+| Gateway           | FastAPI, Python 3.12, uvicorn                                        |
+| Agent runtime     | LangGraph, LangChain, DeerFlow Harness                               |
+| Reverse proxy     | nginx                                                                |
+| Lưu trữ trạng thái| Gateway runtime + checkpointer SQLite/PostgreSQL tùy chọn            |
+
+<Cards num={2}>
+  <Cards.Card title="Bắt đầu nhanh" href="/docs/application/quick-start" />
+  <Cards.Card
+    title="Hướng dẫn triển khai"
+    href="/docs/application/deployment-guide"
+  />
+</Cards>

@@ -1,0 +1,79 @@
+---
+title: Triển khai DeerFlow của riêng bạn
+description: Hướng dẫn này giúp bạn triển khai DeerFlow lên môi trường production bằng Docker Compose cho nhiều người dùng truy cập.
+---
+
+import { Callout, Steps } from "nextra/components";
+
+# Triển khai DeerFlow của riêng bạn
+
+Hướng dẫn này giúp bạn triển khai DeerFlow lên môi trường production bằng Docker Compose cho nhiều người dùng truy cập.
+
+## Điều kiện tiên quyết
+
+- Đã cài đặt Docker và Docker Compose
+- Một máy chủ hoặc VM (khuyến nghị Linux)
+- LLM API key
+
+## Các bước thực hiện
+
+<Steps>
+
+### Clone repository
+
+```bash
+git clone https://github.com/bytedance/deer-flow.git
+cd deer-flow
+```
+
+### Tạo tệp cấu hình
+
+```bash
+cp config.example.yaml config.yaml
+```
+
+Chỉnh sửa `config.yaml` để thêm cấu hình model của bạn.
+
+### Tạo tệp biến môi trường
+
+```bash
+cat > .env << EOF
+OPENAI_API_KEY=sk-your-key-here
+DEER_FLOW_ROOT=$(pwd)
+BETTER_AUTH_SECRET=$(openssl rand -base64 32)
+BETTER_AUTH_URL=https://your-domain.com
+EOF
+```
+
+### Khởi động các dịch vụ
+
+```bash
+docker compose -f docker/docker-compose-dev.yaml up -d
+```
+
+### Kiểm tra triển khai
+
+```bash
+# Kiểm tra tất cả dịch vụ đang hoạt động bình thường
+curl http://localhost:2026/api/models
+
+# Theo dõi log
+docker compose -f docker/docker-compose-dev.yaml logs -f
+```
+
+Mở `http://your-server:2026` trong trình duyệt của bạn.
+
+</Steps>
+
+## Danh sách kiểm tra Production
+
+- Cấu hình HTTPS/TLS cho nginx
+- Đặt `BETTER_AUTH_SECRET` thành một chuỗi ngẫu nhiên đủ mạnh (tối thiểu 32 ký tự)
+- Cấu hình quy tắc tường lửa để chỉ mở các cổng cần thiết
+- Sao lưu thư mục `backend/.deer-flow/` định kỳ
+- Cân nhắc sử dụng sandbox dạng container (`AioSandboxProvider`) để cô lập nhiều người dùng
+
+## Bước tiếp theo
+
+- [Hướng dẫn triển khai đầy đủ](/docs/application/deployment-guide)
+- [Vận hành và Xử lý sự cố](/docs/application/operations-and-troubleshooting)

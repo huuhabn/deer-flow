@@ -1,0 +1,396 @@
+---
+title: Cấu hình
+description: DeerFlow App được cấu hình thông qua hai tệp và một tập hợp các biến môi trường. Trang này trình bày các cấu hình cấp ứng dụng mà hầu hết người vận hành cần thiết lập trước khi triển khai.
+---
+
+import { Callout, Tabs } from "nextra/components";
+
+# Cấu hình
+
+DeerFlow App được cấu hình thông qua hai tệp và một tập hợp các biến môi trường. Trang này trình bày các cấu hình cấp ứng dụng mà hầu hết người vận hành cần thiết lập trước khi triển khai.
+
+## Các tệp cấu hình
+
+| Tệp                      | Mục đích                                                                                          |
+| ------------------------ | ------------------------------------------------------------------------------------------------- |
+| `config.yaml`            | Cấu hình backend: model, sandbox, công cụ, skill, memory và toàn bộ thiết lập Harness             |
+| `extensions_config.json` | Các MCP server và trạng thái bật/tắt skill (được quản lý bởi giao diện App UI và Gateway API)     |
+
+Các biến môi trường của frontend điều khiển quá trình build Next.js và hành vi lúc chạy (runtime).
+
+## config.yaml
+
+Bắt đầu bằng cách sao chép tệp mẫu:
+
+```bash
+cp config.example.yaml config.yaml
+```
+
+Các mục quan trọng nhất cho cấu hình ứng dụng gồm:
+
+### Models
+
+Cấu hình các nhà cung cấp LLM mà agent có thể sử dụng. Bắt buộc phải có ít nhất một model.
+
+<Tabs items={["OpenAI", "Anthropic", "DeepSeek", "Ollama", "llama.cpp", "Gemini"]}>
+  <Tabs.Tab>
+```yaml
+models:
+  - name: gpt-4o
+    use: langchain_openai:ChatOpenAI
+    model: gpt-4o
+    api_key: $OPENAI_API_KEY
+    request_timeout: 600.0
+    max_retries: 2
+    supports_vision: true
+```
+  </Tabs.Tab>
+  <Tabs.Tab>
+```yaml
+models:
+  - name: claude-sonnet-5-5
+    use: langchain_anthropic:ChatAnthropic
+    model: claude-sonnet-5-5
+    api_key: $ANTHROPIC_API_KEY
+    default_request_timeout: 600.0
+    max_retries: 2
+    max_tokens: 8192
+    supports_vision: true
+```
+  </Tabs.Tab>
+  <Tabs.Tab>
+```yaml
+models:
+  - name: deepseek-v4
+    use: deerflow.models.patched_deepseek:PatchedChatDeepSeek
+    model: deepseek-v4-pro
+    api_key: $DEEPSEEK_API_KEY
+    timeout: 600.0
+    max_retries: 2
+    supports_thinking: true
+    when_thinking_enabled:
+      extra_body:
+        thinking:
+          type: enabled
+    when_thinking_disabled:
+      extra_body:
+        thinking:
+          type: disabled
+```
+  </Tabs.Tab>
+  <Tabs.Tab>
+```yaml
+models:
+  - name: qwen3-local
+    use: langchain_ollama:ChatOllama
+    model: qwen3:32b
+    base_url: http://localhost:11434  # Không có hậu tố /v1 — dùng Ollama API gốc
+    num_predict: 8192
+    temperature: 0.7
+    reasoning: true
+    supports_thinking: true
+    supports_vision: false
+```
+
+Cài đặt provider Ollama: `cd backend && uv add 'deerflow-harness[ollama]'`
+
+<Callout type="warning">
+  Hãy dùng <code>langchain_ollama:ChatOllama</code> (không dùng endpoint tương
+  thích OpenAI) cho các model Ollama. API gốc tách biệt chính xác nội dung suy
+  luận (thinking); endpoint tương thích OpenAI có thể làm phẳng hoặc bỏ sót nội
+  dung này.
+</Callout>
+  </Tabs.Tab>
+  <Tabs.Tab>
+```bash
+llama-server -m /path/to/model.gguf --host 0.0.0.0 --port 8080 --alias qwen-local
+```
+
+```yaml
+models:
+  - name: qwen-llamacpp
+    use: langchain_openai:ChatOpenAI
+    model: qwen-local
+    api_key: no-key
+    base_url: http://localhost:8080/v1
+    request_timeout: 600.0
+    max_retries: 2
+    supports_vision: false
+```
+
+`llama-server` cung cấp endpoint `/v1/chat/completions` tương thích OpenAI, vì vậy hãy trỏ `base_url` vào gốc `/v1` của nó. `ChatOpenAI` yêu cầu một API key không rỗng; `no-key` chỉ là giá trị giữ chỗ khi xác thực trên llama.cpp bị tắt. Nếu server dùng `--api-key`, hãy cấu hình giá trị đó thay thế.
+
+Với triển khai Docker, `localhost` trỏ tới chính container DeerFlow. Hãy dùng địa chỉ host có thể truy cập được từ container, chẳng hạn `http://host.docker.internal:8080/v1` trên Docker Desktop.
+
+<Callout type="warning">
+  DeerFlow phụ thuộc vào tool calling. Hãy đảm bảo chat template của model GGUF
+  hỗ trợ function/tool call. Phiên bản llama.cpp hiện tại bật sẵn engine Jinja
+  chat-template theo mặc định; các template tùy chỉnh phải giữ nguyên khả năng
+  hỗ trợ tool-call.
+</Callout>
+  </Tabs.Tab>
+  <Tabs.Tab>
+```yaml
+models:
+  - name: gemini-2.5-pro
+    use: langchain_google_genai:ChatGoogleGenerativeAI
+    model: gemini-2.5-pro
+    gemini_api_key: $GEMINI_API_KEY
+    timeout: 600.0
+    max_retries: 2
+    max_tokens: 8192
+    supports_vision: true
+```
+  </Tabs.Tab>
+</Tabs>
+
+#### Khả năng suy luận (Reasoning)
+
+`supports_thinking` và `supports_reasoning_effort` chỉ cho biết tùy chọn đó có tồn tại hay không. Khi giao thức của một nhà cung cấp khác với các giả định chung của DeerFlow — ví dụ chế độ thinking không thể tắt, hoặc tập giá trị effort khác với `minimal/low/medium/high` — hãy khai báo một khối `reasoning` dạng mapping thay thế. Hai giá trị boolean trên sẽ được suy ra từ khối này, giao diện chat chỉ hiển thị các giá trị mà model chấp nhận, và mọi lời gọi model (chat, tóm tắt, tạo tiêu đề, subagent) đều tuân theo cùng một chính sách. Các giá trị `reasoning: true` / `false` hiện có của Ollama và các chuỗi mức `low` / `medium` / `high` mà các model kiểu gpt-oss nhận vẫn là thiết lập gốc của ChatOllama và không tham gia vào giao thức này.
+
+```yaml
+models:
+  - name: glm-5.3-flash
+    use: deerflow.models.patched_deepseek:PatchedChatDeepSeek
+    model: glm-5.3-flash
+    api_base: https://api.z.ai/api/paas/v4
+    api_key: $ZAI_API_KEY
+    supports_vision: true
+    reasoning:
+      thinking: required            # unsupported | optional | required
+      dialect: openai_extra_body    # auto | openai_extra_body | anthropic | vllm_chat_template | ollama | none
+      history: clear                # preserve | clear
+      effort:
+        values: [low, high, max]    # tập từ vựng riêng của nhà cung cấp
+        default: high               # dùng khi bên gọi không chọn
+        aliases:                    # giá trị chung của DeerFlow -> giá trị của nhà cung cấp
+          minimal: low
+          medium: high
+    extra_body:
+      tool_stream: true
+```
+
+- `thinking: required` luôn giữ thinking ở trạng thái bật ngay cả khi một tác vụ nền yêu cầu tắt; đặt `on_disable_request: reject` để đánh lỗi các lời gọi như vậy thay vì bỏ qua.
+- Các giá trị effort nằm ngoài `values` sẽ được ánh xạ qua `aliases` hoặc rơi về `default`; chúng không bao giờ được gửi tới nhà cung cấp. Các giá trị effort ghi trong profile hoặc trong `when_thinking_enabled` / `when_thinking_disabled` cũng được kiểm tra hợp lệ với `values` lúc khởi động vì lý do tương tự.
+- Khi thay đổi `effort.path`, hãy xóa các khóa `reasoning_effort` cũ khỏi profile và các template thinking. Một giao thức đã khai báo sẽ từ chối các khóa xung đột này khi khởi động. Giao diện chat cũng tự bỏ giá trị effort đặc thù của nhà cung cấp đã ghi nhớ trước đó khi chuyển sang một model cũ không khai báo hỗ trợ nó.
+- `default` cũng áp dụng cho các bên gọi không bao giờ chọn mức effort — như tóm tắt, tạo tiêu đề và subagent — vì vậy hãy chọn mức chi phí mà bạn sẵn sàng trả cho mọi lời gọi nền (`high` ở ví dụ trên, còn `max` để người dùng tự chọn trong khung soạn thảo).
+- `dialect: auto` (mặc định) suy ra payload bật/tắt từ `when_thinking_enabled`, nên các profile hiện có có thể thêm `reasoning` mà không cần viết lại template. Các profile không có khối `reasoning` hoạt động giống hệt như trước đây.
+- `when_thinking_enabled` và `when_thinking_disabled` được gộp sâu (deep-merge) vào các thiết lập của profile: một template có thể thêm hoặc ghi đè khóa, không bao giờ xóa chúng, vì vậy các khóa `extra_body` khác của profile (ví dụ `tool_stream`) vẫn được giữ nguyên qua cả hai trạng thái bật/tắt. Hãy đặt các khóa chỉ dành cho chế độ bật như `extra_body.thinking.budget_tokens` vào `when_thinking_enabled`, không đặt trong `extra_body` gốc của profile — template tắt không thể xóa chúng, và các API kiểu Anthropic sẽ từ chối chúng khi đi kèm `type: disabled`.
+- Các profile mâu thuẫn (ví dụ `required` đi cùng `when_thinking_disabled`) sẽ báo lỗi ngay khi khởi động.
+
+### Sandbox
+
+Chọn môi trường thực thi cho các thao tác tệp và lệnh của agent:
+
+<Tabs items={["Cục bộ (mặc định)", "Docker container", "K8s Provisioner"]}>
+  <Tabs.Tab>
+```yaml
+sandbox:
+  use: deerflow.sandbox.local:LocalSandboxProvider
+```
+  </Tabs.Tab>
+  <Tabs.Tab>
+```yaml
+sandbox:
+  use: deerflow.community.aio_sandbox:AioSandboxProvider
+  image: enterprise-public-cn-beijing.cr.volces.com/vefaas-public/all-in-one-sandbox:latest
+  replicas: 3
+  idle_timeout: 600
+```
+
+Cài đặt: `agent-sandbox` đã là một gói phụ thuộc cốt lõi của `deerflow-harness`, nên không cần bước cài đặt bổ sung nào.
+
+  </Tabs.Tab>
+  <Tabs.Tab>
+```yaml
+sandbox:
+  use: deerflow.community.aio_sandbox:AioSandboxProvider
+  provisioner_url: http://provisioner:8002
+```
+  </Tabs.Tab>
+</Tabs>
+
+### Công cụ (Tools)
+
+Cấu hình các công cụ mà agent được phép truy cập. Mặc định sử dụng DuckDuckGo (không cần API key) và Jina AI cho các tác vụ web:
+
+```yaml
+tools:
+  # Tìm kiếm web (chọn một)
+  - name: web_search
+    group: web
+    use: deerflow.community.ddg_search.tools:web_search_tool # mặc định, không cần key
+  # - name: web_search
+  #   group: web
+  #   use: deerflow.community.tavily.tools:web_search_tool
+  #   api_key: $TAVILY_API_KEY
+
+  # Tải nội dung web (chọn một)
+  - name: web_fetch
+    group: web
+    use: deerflow.community.jina_ai.tools:web_fetch_tool
+
+  # Tìm kiếm hình ảnh
+  - name: image_search
+    group: web
+    use: deerflow.community.image_search.tools:image_search_tool
+
+  # Thao tác tệp
+  - name: ls
+    group: file:read
+    use: deerflow.sandbox.tools:ls_tool
+  - name: read_file
+    group: file:read
+    use: deerflow.sandbox.tools:read_file_tool
+  - name: glob
+    group: file:read
+    use: deerflow.sandbox.tools:glob_tool
+  - name: grep
+    group: file:read
+    use: deerflow.sandbox.tools:grep_tool
+  - name: write_file
+    group: file:write
+    use: deerflow.sandbox.tools:write_file_tool
+  - name: str_replace
+    group: file:write
+    use: deerflow.sandbox.tools:str_replace_tool
+  - name: bash
+    group: bash
+    use: deerflow.sandbox.tools:bash_tool
+```
+
+### Cơ sở dữ liệu backend
+
+DeerFlow sử dụng mục `database` cho cả dữ liệu checkpoint của LangGraph và dữ liệu ứng dụng như các lượt chạy (runs), phản hồi (feedback) và metadata của thread.
+
+Mặc định, DeerFlow dùng SQLite cho lưu trữ cục bộ trên một node duy nhất:
+
+```yaml
+database:
+  backend: sqlite
+  sqlite_dir: .deer-flow/data
+```
+
+Chế độ SQLite lưu mọi thứ trong một tệp `deerflow.db`. Cách này ổn cho phát triển hoặc triển khai một người dùng, nhưng lưu lượng truy cập đồng thời ở production có thể chạm giới hạn một tiến trình ghi của SQLite và gây ra lỗi `sqlite3.OperationalError: database is locked`.
+
+Với môi trường production hoặc triển khai nhiều người dùng, hãy dùng Postgres:
+
+```yaml
+database:
+  backend: postgres
+  postgres_url: $DATABASE_URL
+
+run_events:
+  backend: db
+```
+
+Thiết lập `DATABASE_URL` trong môi trường của bạn, ví dụ `postgresql://user:password@localhost:5432/deerflow`.
+
+Cài đặt hỗ trợ PostgreSQL cho các lần chạy cục bộ:
+
+```bash
+cd backend && uv sync --all-packages --extra postgres
+```
+
+Với Docker hoặc khởi chạy qua script, đặt `UV_EXTRAS=postgres` trước khi cài đặt hoặc build. Mục `checkpointer` độc lập kiểu cũ vẫn được chấp nhận để tương thích ngược, nhưng hãy ưu tiên dùng `database` cho các triển khai mới.
+
+### Memory
+
+```yaml
+memory:
+  enabled: true
+  injection_enabled: true
+  manager_class: deermem          # bộ chọn backend: deermem | noop | openviking | đường dẫn dấu chấm
+  mode: middleware                 # middleware (mặc định) | tool (thử nghiệm)
+  backend_config:                  # tham số riêng của DeerMem (backend tự diễn giải các tham số này)
+    storage_path: ""               # rỗng = deer-flow base_dir (memory từng người dùng nằm bên dưới)
+    debounce_seconds: 30
+    max_facts: 100
+    fact_confidence_threshold: 0.7
+    max_injection_tokens: 2000
+    # model:                       # LLM để trích xuất; bỏ trống tất cả trường = dùng model mặc định của app
+    #   provider: openai
+    #   model: gpt-4o-mini
+    #   api_key: $OPENAI_API_KEY
+```
+
+Backend `openviking` tùy chọn kết nối tới một OpenViking server độc lập thông qua `langchain-openviking` ở chế độ `mode: middleware` thay vì sử dụng các trường DeerMem ở trên. Nó hỗ trợ triển khai một người dùng (`owner_user_id` + `api_key_env`) cũng như cô lập nhiều người dùng và nhiều tenant theo nguyên tắc fail-closed bằng OpenViking USER API key riêng cho từng người dùng qua `user_credentials` hoặc `credential_provider` (với `tenant_id` và `client_pool` tùy chọn), cùng với `base_url`, `failure_policy` và `retrieval`. Xem `docs/OPENVIKING.md` trong repository để biết cấu hình đầy đủ và trình tự khởi động Docker.
+
+## Biến môi trường Frontend
+
+Thiết lập các biến này trước khi chạy `pnpm build` hoặc khởi động frontend ở chế độ production:
+
+| Biến                             | Bắt buộc                    | Mô tả                                                                   |
+| -------------------------------- | --------------------------- | ----------------------------------------------------------------------- |
+| `BETTER_AUTH_SECRET`             | **Bắt buộc** ở production   | Secret để ký phiên làm việc. Dùng `openssl rand -base64 32`.            |
+| `BETTER_AUTH_URL`                | Khuyến nghị                 | Base URL công khai (ví dụ: `https://your-domain.com`)                   |
+| `SKIP_ENV_VALIDATION`            | Tùy chọn                    | Đặt thành `1` để bỏ qua kiểm tra env khi build (không khuyến nghị)      |
+| `NEXT_PUBLIC_BACKEND_BASE_URL`   | Tùy chọn                    | Ghi đè base URL của Gateway dùng cho các lệnh gọi REST và SSR           |
+| `NEXT_PUBLIC_LANGGRAPH_BASE_URL` | Tùy chọn                    | Ghi đè base URL của LangGraph API (mặc định là `<backend>/api`)         |
+
+Trong môi trường phát triển, thiết lập các biến này trong tệp `.env` ở thư mục gốc repo:
+
+```bash
+BETTER_AUTH_SECRET=your-strong-secret-here-min-32-chars
+```
+
+## extensions_config.json
+
+Tệp này quản lý kết nối tới các MCP server và trạng thái bật/tắt skill. Nó được tạo tự động khi bạn quản lý extension lần đầu qua giao diện App UI hoặc Gateway API.
+
+Ví dụ cấu hình thủ công:
+
+```json
+{
+  "mcpServers": {
+    "my-server": {
+      "command": "npx",
+      "args": ["-y", "@my-org/my-mcp-server"],
+      "enabled": true
+    }
+  },
+  "skills": {
+    "deep-research": { "enabled": true },
+    "data-analysis": { "enabled": true }
+  }
+}
+```
+
+## Nâng cấp cấu hình
+
+Khi schema cấu hình thay đổi, `config_version` sẽ được tăng lên. Để gộp các trường mới vào tệp cấu hình hiện có mà không làm mất các tùy chỉnh của bạn:
+
+```bash
+make config-upgrade
+```
+
+## Biến môi trường Runtime
+
+DeerFlow đọc các biến này từ môi trường tiến trình của chính nó — thông qua tệp `.env`, môi trường Docker hoặc shell.
+
+Chỉ `DEER_FLOW_SKILLS_PATH` mới phân giải giá trị tương đối dựa trên `DEER_FLOW_PROJECT_ROOT`. `DEER_FLOW_HOME` và `DEER_FLOW_CONFIG_PATH` được dùng nguyên trạng, nên một giá trị tương đối sẽ phân giải theo thư mục làm việc hiện tại của tiến trình — hãy đặt cả hai thành đường dẫn tuyệt đối để trạng thái ghi được và tệp cấu hình được nạp nằm đúng nơi bạn mong muốn.
+
+| Biến                     | Mặc định                            | Mô tả                                                                                              |
+| ------------------------ | ----------------------------------- | -------------------------------------------------------------------------------------------------- |
+| `DEER_FLOW_PROJECT_ROOT` | thư mục làm việc hiện tại           | Gốc cho các đường dẫn mặc định tương đối theo dự án, bao gồm cả việc tìm kiếm `skills`             |
+| `DEER_FLOW_HOME`         | `<project root>/.deer-flow`         | Thư mục có thể ghi cho trạng thái runtime (threads, uploads); hãy dùng đường dẫn tuyệt đối         |
+| `DEER_FLOW_CONFIG_PATH`  | tự động tìm dưới thư mục gốc dự án  | Đường dẫn tuyệt đối tới `config.yaml`                                                              |
+| `DEER_FLOW_SKILLS_PATH`  | `<project root>/skills`             | Thư mục chứa các định nghĩa skill (giá trị tương đối được phân giải dựa trên thư mục gốc dự án)    |
+| `AUTH_JWT_SECRET`        | tự động tạo                         | Secret ký JWT cho Gateway                                                                          |
+
+Mức độ chi tiết của log không phải là biến môi trường — thay vào đó hãy đặt `log_level` trong `config.yaml` (`debug`, `info`, `warning` hoặc `error`; mặc định `info`). Xem [Cấu hình Harness](/docs/harness/configuration) để biết tài liệu tham chiếu các module.
+
+`DEER_FLOW_ROOT` là biến phía máy host chỉ dành cho Docker Compose dev stack; tiến trình DeerFlow không đọc biến này. Xem [Hướng dẫn triển khai](/docs/application/deployment-guide).
+
+Khi `AUTH_JWT_SECRET` không được đặt, DeerFlow tự tạo một secret ở lần khởi động đầu tiên và lưu vào `.jwt_secret`, nhờ đó các phiên vẫn tồn tại qua các lần khởi động lại. Hãy đặt biến này một cách tường minh ở môi trường production để giữ một giá trị bí mật ổn định.
+
+<Cards num={2}>
+  <Cards.Card
+    title="Hướng dẫn triển khai"
+    href="/docs/application/deployment-guide"
+  />
+  <Cards.Card
+    title="Cấu hình Harness"
+    href="/docs/harness/configuration"
+  />
+</Cards>

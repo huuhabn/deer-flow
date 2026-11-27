@@ -1,0 +1,131 @@
+---
+title: Danh mục Subagent
+description: Giá trị mặc định và tính khả dụng của subagent tích hợp sẵn, ba nguồn định nghĩa và thứ tự ưu tiên, phạm vi ủy thác của Custom Agent, và các ACP agent bên ngoài.
+---
+
+import { Callout } from "nextra/components";
+
+# Danh mục Subagent
+
+Tập hợp các subagent mà công cụ `task` có thể nhìn thấy được gọi là **danh mục (catalog)**. Nó được gộp từ ba nguồn rồi lọc theo danh sách cho phép (allowlist) của bên gọi. Chương này giải thích cách định nghĩa từng nguồn và nguồn nào thắng khi có xung đột.
+
+## Subagent tích hợp sẵn
+
+| Tên               | Công cụ                                                | Số lượt tối đa mặc định | Timeout mặc định | Dùng cho                                                      |
+| ----------------- | ------------------------------------------------------ | ----------------------- | ---------------- | ------------------------------------------------------------- |
+| `general-purpose` | Kế thừa mọi công cụ của Lead Agent                     | 150                     | 1800 s           | Suy luận nhiều bước, tìm kiếm web, thao tác tệp, tạo artifact |
+| `bash`            | `bash`, `ls`, `read_file`, `write_file`, `str_replace` | 60                      | 1800 s           | Viết script, xử lý dữ liệu, chuyển đổi tệp, thiết lập môi trường |
+
+Cả hai đều dùng model `inherit`, nghĩa là dùng model hiện tại của Lead Agent. Cả hai đều từ chối `task`, `ask_clarification` và `present_files`.
+
+`bash` chỉ xuất hiện trong danh mục khi sandbox cho phép thực thi lệnh:
+
+- Không khả dụng nếu không có mục `sandbox`.
+- Khả dụng với bất kỳ container sandbox nào (mọi provider không phải local).
+- Ủy thác `bash` yêu cầu một provider cô lập. Local provider chỉ phục vụ các công cụ tệp của workspace.
+
+System prompt của `general-purpose` mang một khối `tool_restrictions` nêu rõ rằng `task` không khả dụng và nó tuyệt đối không được khởi tạo thêm subagent; khi cần chạy song song, nó nên dùng tiến trình nền bash hoặc làm tuần tự.
+
+## Ba nguồn định nghĩa và thứ tự ưu tiên
+
+| Nguồn         | Định nghĩa tại                   | Ai thay đổi được                           |
+| ------------- | -------------------------------- | ------------------------------------------ |
+| Tích hợp sẵn  | Mã nguồn                         | Không ai; chỉ có thể ghi đè tham số        |
+| `config.yaml` | `subagents.custom_agents.<name>` | Người vận hành, cần khởi động lại          |
+| Được quản lý  | **Settings → Subagents**         | Quản trị viên, có hiệu lực ngay lập tức    |
+
+Thứ tự ưu tiên khi chạy là **tích hợp sẵn → `config.yaml` → được quản lý (managed)**. Một định nghĩa được quản lý trùng tên với mục tích hợp sẵn hoặc `config.yaml` vẫn được lưu trữ và hiển thị dấu hiệu xung đột trong Settings, nhưng bị loại khỏi danh mục runtime.
+
+Ngoài ra, `subagents.agents.<name>` có thể ghi đè `timeout_seconds`, `max_turns`, `model`, `skills` và `token_budget` cho một subagent từ bất kỳ nguồn nào. Danh mục trong Settings hiển thị các phần ghi đè `timeout_seconds`, `max_turns`, `model` và `skills`.
+
+<Callout type="warning">
+  `subagents.timeout_seconds` và `subagents.max_turns` toàn cục chỉ áp dụng
+  cho subagent tích hợp sẵn. Custom agent trong `config.yaml` và subagent được
+  quản lý có giá trị mặc định riêng (900 giây, 50 lượt); hãy thay đổi chúng
+  thông qua phần ghi đè theo từng agent `subagents.agents.<name>`.
+</Callout>
+
+## Định nghĩa trong config.yaml
+
+```yaml
+subagents:
+  custom_agents:
+    analysis:
+      description: "Data analysis specialist for processing datasets and generating insights"   # bắt buộc; hiển thị trong danh mục của Lead Agent
+      system_prompt: |                                                                          # bắt buộc
+        You are a data analysis specialist...
+      tools: null            # null kế thừa mọi công cụ của Lead Agent; hoặc truyền một danh sách cho phép
+      disallowed_tools:      # mặc định; task luôn không khả dụng, hai công cụ còn lại chỉ bị chặn khi nằm trong danh sách này
+        - task
+        - ask_clarification
+        - present_files
+      skills: null           # null kế thừa mọi skill đã bật; [] không lộ skill nào
+      model: inherit         # hoặc tên một model đã cấu hình
+      max_turns: 50
+      timeout_seconds: 900
+```
+
+Dòng đầu tiên của `description` được render vào khối `subagent_system` trong system prompt của Lead Agent. Nó được HTML-escape trước, nên các dấu ngoặc nhọn trong mô tả không thể biến thành thẻ.
+
+## Quản lý trong Settings
+
+Quản trị viên thêm các worker tái sử dụng tại **Settings → Subagents**. Mỗi định nghĩa có:
+
+| Trường                       | Ghi chú                                                                                                    |
+| ---------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `name`                       | Chỉ gồm chữ cái, chữ số và dấu gạch ngang; lưu dưới dạng chữ thường và dùng làm `subagent_type`            |
+| `display_name`               | Tùy chọn                                                                                                   |
+| `description`                | Mô tả điều phối mà Lead Agent dùng để quyết định khi nào ủy thác                                           |
+| `system_prompt`              | System prompt                                                                                              |
+| `tools` / `disallowed_tools` | Danh sách cho phép và từ chối. `task`, `ask_clarification` và `present_files` luôn được gộp vào danh sách từ chối |
+| `skills`                     | Danh sách skill cho phép                                                                                   |
+| `model`                      | `inherit` hoặc tên model đã cấu hình, được kiểm tra hợp lệ khi lưu                                         |
+| `max_turns`                  | Mặc định 50                                                                                                |
+| `timeout_seconds`            | Mặc định 900                                                                                               |
+| `enabled`                    | Định nghĩa bị tắt sẽ rời khỏi danh mục runtime                                                             |
+
+Các định nghĩa tích hợp sẵn và `config.yaml` xuất hiện trong cùng danh mục dưới dạng các mục chỉ đọc.
+
+Việc lưu trữ tuân theo backend của Custom Agent: `agent_storage.backend: file` ghi một tệp JSON nguyên tử cho mỗi định nghĩa dưới `DEER_FLOW_HOME/managed-subagents/`; `agent_storage.backend: db` lưu chúng trong cơ sở dữ liệu ứng dụng dùng chung cho các triển khai đa thực thể (multi-instance). Các định nghĩa này áp dụng trên toàn hệ thống triển khai, không theo phạm vi người dùng. API nằm tại `/api/subagents`: bất kỳ người dùng nào cũng có thể liệt kê danh mục (system prompt chỉ hiển thị với quản trị viên), trong khi tạo, cập nhật và xóa yêu cầu quyền quản trị viên. Runtime lưu cache các định nghĩa trong khoảng một giây.
+
+## Phạm vi ủy thác của Custom Agent
+
+Lead Agent mặc định nhìn thấy mọi subagent đang bật ở runtime. Mỗi Custom Agent có thể thu hẹp phạm vi đó bằng tùy chọn **Subagent access** trong phần cài đặt agent của nó:
+
+| Tùy chọn              | Tác dụng                                                                                   |
+| --------------------- | ------------------------------------------------------------------------------------------ |
+| All enabled subagents | Không có hạn chế bổ sung                                                                   |
+| No subagents          | Ủy thác vẫn tắt ngay cả khi request bật chế độ Ultra                                       |
+| Selected subagents    | Prompt chỉ liệt kê các tên đã chọn, và `task` cùng `batch_task` chỉ chấp nhận các tên đó   |
+
+Danh sách cho phép được chụp nhanh (snapshot) vào metadata của lượt chạy khi bắt đầu và được công cụ `task` thực thi lại một lần nữa, nên phía client không thể vượt qua bằng cách gọi thẳng tên một subagent bị ẩn. Bộ mô tả lắp ráp mà các extension nhìn thấy (`effective_policies.subagents`) cũng được lọc theo cùng danh sách cho phép và không bao giờ làm lộ toàn bộ danh mục.
+
+## ACP agent bên ngoài
+
+Bên cạnh các subagent tích hợp sẵn và tùy chỉnh, DeerFlow có thể ủy thác cho các agent bên ngoài chạy dưới dạng tiến trình riêng biệt qua **Agent Client Protocol (ACP)**, bao gồm các CLI bên thứ ba được bọc bằng một ACP adapter.
+
+```yaml
+acp_agents:
+  claude_code:
+    command: npx
+    args: ["-y", "@zed-industries/claude-agent-acp"]
+    description: Claude Code for implementation, refactoring, and debugging
+    model: null
+    # auto_approve_permissions: false   # false sẽ từ chối mọi yêu cầu cấp quyền từ agent
+    # timeout_seconds: 1800             # cùng định dạng như subagents.timeout_seconds
+    # env:
+    #   ANTHROPIC_API_KEY: $ANTHROPIC_API_KEY
+
+  codex:
+    command: npx
+    args: ["-y", "@zed-industries/codex-acp"]
+    description: Codex CLI for repository tasks and code generation
+    model: null
+```
+
+Lead Agent gọi chúng thông qua công cụ `invoke_acp_agent`. Các ACP agent không đi qua danh mục, năng lực hay sổ cái của `task`; chỉ có `timeout_seconds` của riêng chúng giới hạn chúng.
+
+<Callout type="tip">
+  Các lệnh `claude` và `codex` thuần mặc định không tương thích với ACP. Hãy sử
+  dụng các gói adapter ở trên hoặc một wrapper tương thích ACP khác.
+</Callout>

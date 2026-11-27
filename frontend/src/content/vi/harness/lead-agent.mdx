@@ -1,0 +1,156 @@
+---
+title: Lead Agent
+description: Lead Agent là bộ thực thi trung tâm trong một thread của DeerFlow. Mọi cuộc hội thoại, tác vụ và quy trình làm việc đều đi qua nó. Hiểu cách Lead Agent hoạt động giúp bạn cấu hình hiệu quả và mở rộng khi cần.
+---
+
+import { Callout, Steps } from "nextra/components";
+
+# Lead Agent
+
+<Callout type="info" emoji="🧠">
+  Lead Agent là đơn vị suy luận và điều phối chính trong mọi thread của
+  DeerFlow. Nó quyết định cần làm gì, gọi các công cụ, ủy quyền cho subagent
+  và trả về các artifact.
+</Callout>
+
+Lead Agent là bộ thực thi trung tâm trong một thread của DeerFlow. Mọi cuộc hội thoại, tác vụ và quy trình làm việc đều đi qua nó. Hiểu cách Lead Agent hoạt động giúp bạn cấu hình hiệu quả và mở rộng khi cần.
+
+## Lead Agent làm gì
+
+Lead Agent chịu trách nhiệm:
+
+- tiếp nhận tin nhắn của người dùng và duy trì trạng thái hội thoại,
+- suy luận về bước tiếp theo (lập kế hoạch, lựa chọn công cụ, ủy quyền),
+- gọi các công cụ — tích hợp sẵn, cộng đồng, MCP hoặc công cụ của kỹ năng,
+- ủy quyền các tác vụ con cho subagent thông qua công cụ `task`,
+- quản lý các artifact (tệp tin, kết quả đầu ra, sản phẩm bàn giao),
+- cập nhật danh sách todo trong chế độ lập kế hoạch (plan mode), và
+- trả về phản hồi cuối cùng hoặc các artifact cho người dùng.
+
+Lead Agent không gán cứng một quy trình làm việc cụ thể nào. Nó sử dụng khả năng suy luận của mô hình để thích ứng với bất kỳ tác vụ nào người dùng đưa ra, được hướng dẫn bởi system prompt và các kỹ năng hiện đang nằm trong phạm vi áp dụng.
+
+## Nền tảng runtime
+
+Lead Agent được xây dựng trên các thành phần cơ bản của **LangGraph** và **LangChain Agent**. Cụ thể:
+
+- [`create_agent`](https://docs.langchain.com/oss/python/langchain/agents) từ `langchain.agents` bọc LLM thành một vòng lặp agent gọi công cụ.
+- LangGraph quản lý `ThreadState` và cung cấp mô hình checkpoint, streaming và thực thi đồ thị.
+- Một **chuỗi middleware** bọc quanh mỗi lượt của vòng lặp agent, cung cấp các khả năng xuyên suốt như bộ nhớ, tóm tắt và làm rõ thông tin.
+
+## Luồng thực thi
+
+<Steps>
+
+### Tiếp nhận tin nhắn
+
+Tin nhắn của người dùng đến và được thêm vào `ThreadState.messages`. `ThreadState` lưu giữ toàn bộ lịch sử hội thoại, danh sách todo đang hoạt động, các artifact tích lũy và metadata của runtime.
+
+### Tiền xử lý middleware
+
+Trước khi gọi mô hình, mỗi middleware đang hoạt động có cơ hội chỉnh sửa trạng thái. Ví dụ, `MemoryMiddleware` chèn các dữ kiện bộ nhớ đã lưu vào system prompt, và `SummarizationMiddleware` có thể nén các tin nhắn cũ nếu vượt quá ngân sách token.
+
+### Suy luận LLM
+
+Mô hình nhận các tin nhắn hiện tại (bao gồm system prompt kèm hướng dẫn của các kỹ năng đang hoạt động) và tạo ra một phản hồi trực tiếp hoặc một hay nhiều yêu cầu gọi công cụ.
+
+### Thực thi công cụ
+
+Nếu có yêu cầu gọi công cụ, chúng được điều phối đến các trình xử lý tương ứng — công cụ sandbox cho thao tác tệp và lệnh, công cụ cộng đồng cho truy cập web, hoặc công cụ `task` để ủy quyền cho subagent.
+
+### Hậu xử lý middleware
+
+Sau khi kết quả công cụ được trả về và trước lần gọi mô hình tiếp theo, các middleware chạy lại. `TitleMiddleware` có thể tạo tiêu đề thread ở lượt trao đổi đầu tiên, và `TodoMiddleware` có thể cập nhật danh sách tác vụ.
+
+### Lặp lại hoặc phản hồi
+
+Nếu mô hình cần thêm thông tin (ví dụ: công cụ trả về kết quả một phần), vòng lặp tiếp tục. Khi mô hình quyết định tác vụ đã hoàn tất, nó tạo ra tin nhắn cuối cùng và vòng lặp kết thúc.
+
+### Cập nhật trạng thái
+
+`ThreadState` được cập nhật với các tin nhắn mới, artifact và hàng đợi bộ nhớ. Nếu checkpointer được cấu hình, trạng thái sẽ được lưu trữ bền vững.
+
+</Steps>
+
+## Lựa chọn mô hình
+
+Lead Agent xác định mô hình sẽ sử dụng tại runtime theo thứ tự ưu tiên sau:
+
+1. `model_name` (hoặc `model`) từ cấu hình theo từng yêu cầu, nếu được cung cấp và hợp lệ.
+2. Trường `model` trong cấu hình của custom agent đang hoạt động, nếu một agent được chỉ định.
+3. Mô hình đầu tiên trong danh sách `models:` của `config.yaml` (mặc định toàn cục).
+
+Nếu tên mô hình được yêu cầu không có trong cấu hình, hệ thống sẽ quay về mô hình mặc định và ghi cảnh báo vào log.
+
+```yaml
+models:
+  - name: my-primary-model
+    use: langchain_openai:ChatOpenAI
+    model: gpt-4o
+    api_key: $OPENAI_API_KEY
+    request_timeout: 600.0
+    max_retries: 2
+    supports_vision: true
+
+  - name: my-fast-model
+    use: langchain_openai:ChatOpenAI
+    model: gpt-4o-mini
+    api_key: $OPENAI_API_KEY
+```
+
+Mục đầu tiên (`my-primary-model`) trở thành mặc định. Bất kỳ yêu cầu nào không chỉ định mô hình, hoặc chỉ định tên mô hình không xác định, sẽ sử dụng mô hình này.
+
+## Chế độ suy nghĩ (Thinking mode)
+
+Nếu mô hình hỗ trợ suy luận mở rộng (ví dụ: DeepSeek Reasoner, Doubao có bật thinking, Anthropic Claude có thinking), Lead Agent có thể chạy ở **chế độ suy nghĩ (thinking mode)**. Trong chế độ này, các bước suy luận nội bộ của mô hình hiển thị trong luồng phản hồi.
+
+Chế độ suy nghĩ được điều khiển theo từng yêu cầu thông qua cờ `thinking_enabled`. Nếu bật thinking nhưng mô hình đã cấu hình không hỗ trợ, hệ thống sẽ hạ cấp an toàn và ghi cảnh báo vào log.
+
+```yaml
+models:
+  - name: deepseek-v4
+    use: deerflow.models.patched_deepseek:PatchedChatDeepSeek
+    model: deepseek-v4-pro
+    api_key: $DEEPSEEK_API_KEY
+    supports_thinking: true
+    when_thinking_enabled:
+      extra_body:
+        thinking:
+          type: enabled
+    when_thinking_disabled:
+      extra_body:
+        thinking:
+          type: disabled
+```
+
+## Chế độ lập kế hoạch (Plan mode)
+
+Khi `is_plan_mode` được đặt thành `true` trong cấu hình yêu cầu, `TodoMiddleware` được kích hoạt. Agent duy trì một danh sách tác vụ có cấu trúc và cập nhật nó tại các cột mốc quan trọng. Các mục có thể mang trạng thái `pending`, `in_progress`, `completed`, `blocked` hoặc `waiting`; `completed` nghĩa là công việc đã hoàn thành trọn vẹn và được xác minh, trong khi `blocked` và `waiting` giải thích lý do lượt chạy hiện tại chưa thể tiếp tục.
+
+Chế độ lập kế hoạch phù hợp cho các tác vụ phức tạp, nhiều bước nơi việc hiển thị tiến độ từng phần có giá trị. Đối với các yêu cầu đơn giản, nên tắt đi để tránh chi phí phụ trội không cần thiết.
+
+## Custom agents
+
+Cùng một runtime của Lead Agent vận hành cả agent mặc định lẫn bất kỳ custom agent nào bạn tạo. Một custom agent chỉ khác ở:
+
+- **tên** ASCII duy nhất, được API, route và lưu trữ sử dụng,
+- **system prompt** hoặc các hướng dẫn riêng cho agent,
+- các **kỹ năng** mà nó có quyền truy cập,
+- các **nhóm công cụ** (tool groups) mà nó có thể sử dụng, và
+- **mô hình** mặc định của nó.
+
+Custom agent được tạo thông qua giao diện DeerFlow App hoặc qua endpoint `/api/agents`. Cả hai đường dẫn đều yêu cầu `agents_api.enabled: true` trong `config.yaml`; API quản lý bị tắt theo mặc định. Với `agent_storage.backend: file` mặc định, cấu hình được lưu theo từng người dùng tại `{base_dir}/users/{user_id}/agents/{name}/config.yaml`, trong đó `{base_dir}` là `DEER_FLOW_HOME` (mặc định: `backend/.deer-flow`). Với `agent_storage.backend: db`, các định nghĩa được lưu vào cơ sở dữ liệu SQL dùng chung; tùy chọn này yêu cầu `database.backend: sqlite` hoặc `database.backend: postgres`. Dùng `backend/scripts/migrate_agents_to_db.py` để chuyển đổi các định nghĩa đang lưu dạng tệp sang cơ sở dữ liệu.
+
+<Callout type="tip">
+  Khi một custom agent được chọn trong một thread, Lead Agent sẽ tải cấu hình
+  của agent đó tại runtime. Việc chuyển đổi mô hình hoặc kỹ năng cho một agent
+  cụ thể không cần khởi động lại máy chủ.
+</Callout>
+
+## Chế độ khởi tạo (Bootstrap mode)
+
+DeerFlow bao gồm một **chế độ khởi tạo (bootstrap mode)** đặc biệt cho việc thiết lập ban đầu các custom agent. Khi `is_bootstrap: true` được truyền trong cấu hình yêu cầu, Lead Agent chạy với một system prompt tối giản và chỉ mở các công cụ thiết lập cốt lõi. Chế độ này được dùng nội bộ để hướng dẫn luồng cấu hình agent lần đầu.
+
+<Cards num={2}>
+  <Cards.Card title="Middlewares" href="/docs/harness/middlewares" />
+  <Cards.Card title="Công cụ (Tools)" href="/docs/harness/tools" />
+</Cards>

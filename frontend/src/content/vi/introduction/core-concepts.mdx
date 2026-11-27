@@ -1,0 +1,118 @@
+---
+title: Khái niệm cốt lõi
+description: Trước khi đi sâu hơn vào DeerFlow, việc nắm vững một vài khái niệm xuất hiện xuyên suốt hệ thống sẽ rất hữu ích. Những khái niệm này giải thích DeerFlow đang tối ưu cho điều gì và tại sao kiến trúc của nó lại được thiết kế như vậy.
+---
+
+import { Callout } from "nextra/components";
+
+# Khái niệm cốt lõi
+
+<Callout type="important" emoji="🧠">
+  DeerFlow sẽ dễ hiểu nhất nếu bạn coi nó là một runtime dành cho các agent
+  dài hạn, chứ không chỉ là một giao diện chat hay một đồ thị workflow.
+</Callout>
+
+Trước khi đi sâu hơn vào DeerFlow, việc nắm vững một vài khái niệm xuất hiện xuyên suốt hệ thống sẽ rất hữu ích. Những khái niệm này giải thích DeerFlow đang tối ưu cho điều gì và tại sao kiến trúc của nó lại được thiết kế như vậy.
+
+## Harness
+
+Trong DeerFlow, **harness** là lớp runtime cung cấp cho agent môi trường cần thiết để thực hiện công việc thực tế.
+
+Một framework thông thường chỉ cung cấp các lớp trừu tượng và các khối xây dựng cơ bản. Một harness tiến xa hơn: nó đóng gói một tập hợp các năng lực runtime có định hướng rõ ràng để agent có thể lập kế hoạch, hành động, sử dụng tools, quản lý tệp và vận hành qua các tác vụ dài mà bạn không phải xây dựng lại cùng một hạ tầng mỗi lần.
+
+Trên thực tế, harness của DeerFlow bao gồm các thành phần như:
+
+- truy cập tool,
+- nạp skill,
+- thực thi trong sandbox,
+- memory,
+- điều phối subagent, và
+- quản lý context.
+
+Đó là lý do DeerFlow không chỉ là một lớp bọc model và cũng không chỉ là một đồ thị workflow. Nó là một môi trường runtime dành cho các agent.
+
+## Long-horizon agent
+
+**Long-horizon agent** (agent dài hạn) là một agent duy trì được giá trị hữu ích xuyên suốt một chuỗi hành động thay vì chỉ tạo ra một câu trả lời duy nhất.
+
+Loại agent này có thể cần:
+
+1. lập kế hoạch,
+2. liên tục quyết định bước tiếp theo,
+3. gọi nhiều tool nhiều lần,
+4. kiểm tra và chỉnh sửa tệp,
+5. lưu trữ kết quả trung gian, và
+6. trả về một artifact có thể sử dụng được ở bước cuối.
+
+Điểm quan trọng không chỉ nằm ở thời gian chạy, mà là sự phối hợp bền vững qua nhiều bước.
+
+DeerFlow được thiết kế cho loại công việc này. Kiến trúc của nó giả định rằng các tác vụ hữu ích thường cần nhiều hơn một lần gọi tool và nhiều hơn một lượt suy luận.
+
+## Skill
+
+**Skill** là một gói năng lực hướng tác vụ, dạy cho agent cách thực hiện một nhóm công việc nhất định.
+
+Skill không chỉ là một nhãn dán. Nó thường bao gồm các hướng dẫn có cấu trúc, workflow, thực hành tốt nhất và tài nguyên hỗ trợ có thể được nạp khi phù hợp. Điều này giữ cho agent nền tảng luôn tổng quát trong khi vẫn cho phép bổ sung hành vi chuyên biệt chỉ khi cần thiết.
+
+Trong DeerFlow, nghiên cứu chuyên sâu (deep research) là một skill. Phân tích dữ liệu, sinh nội dung, các workflow hướng thiết kế và những nhóm tác vụ khác cũng có thể được biểu diễn dưới dạng skill.
+
+Đây là một phần trọng tâm trong mô hình tư duy của DeerFlow: runtime giữ vai trò tổng quát, còn các skill cung cấp tính chuyên biệt hóa.
+
+## Sandbox
+
+**Sandbox** là môi trường thực thi cô lập nơi agent thực hiện các công việc liên quan đến tệp và dòng lệnh.
+
+Thay vì coi agent như một trình sinh văn bản thuần túy, DeerFlow cung cấp cho nó một không gian làm việc nơi nó có thể đọc tệp, ghi đầu ra, chạy lệnh và tạo ra artifact. Điều này giúp hệ thống hữu ích hơn nhiều cho lập trình, phân tích và các workflow nhiều bước.
+
+Tính cô lập rất quan trọng vì quá trình thực thi cần được kiểm soát và có thể tái lập. Sandbox chính là yếu tố cho phép DeerFlow hỗ trợ hành động thực tế, chứ không chỉ dừng lại ở hội thoại.
+
+## Subagent
+
+**Subagent** là một worker chuyên trách xử lý một tác vụ con được ủy quyền.
+
+Khi một tác vụ quá rộng đối với một luồng suy luận đơn lẻ, DeerFlow có thể chia nhỏ công việc thành các đơn vị nhỏ hơn và chạy chúng riêng biệt. Subagent giúp khám phá song song, thực thi trong phạm vi giới hạn và giảm tải cho agent chính.
+
+Ý tưởng cốt lõi là sự cô lập. Một subagent không cần toàn bộ lịch sử hội thoại hay mọi chi tiết từ context cha. Nó chỉ cần những thông tin cần thiết để giải quyết tốt phần việc được giao.
+
+## Context engineering
+
+**Context engineering** là kỹ thuật kiểm soát những gì agent nhìn thấy, ghi nhớ và bỏ qua để nó duy trì hiệu quả theo thời gian.
+
+Các tác vụ dài gây áp lực lớn lên context window. Nếu mọi thứ đều được giữ nguyên trực tiếp mãi mãi, agent sẽ trở nên chậm hơn, nhiều nhiễu hơn và kém tin cậy hơn. DeerFlow giải quyết vấn đề này bằng các kỹ thuật như tóm tắt (summarization), giới hạn phạm vi context cho subagent, và sử dụng hệ thống tệp làm bộ nhớ làm việc bên ngoài.
+
+Đây là một trong những ý tưởng quan trọng nhất của DeerFlow. Hành vi tốt của agent không chỉ phụ thuộc vào một model mạnh hơn, mà còn phụ thuộc vào việc cung cấp cho model đúng tập dữ liệu làm việc vào đúng thời điểm.
+
+## Memory
+
+**Memory** là cơ chế của DeerFlow để lưu giữ thông tin hữu ích xuyên suốt các phiên làm việc.
+
+Thay vì bắt đầu lại từ con số không mỗi lần, hệ thống có thể lưu lại các thông tin như tùy chọn của người dùng, ngữ cảnh dự án lặp lại và các sự kiện bền vững giúp cải thiện những tương tác sau này. Memory giúp agent thích nghi tốt hơn và bớt lặp lại.
+
+Trong DeerFlow, memory là một phần của runtime, chứ không phải tính năng chắp vá gắn thêm ở bên trên.
+
+## Artifact
+
+**Artifact** là đầu ra cụ thể từ công việc của agent.
+
+Đầu ra đó có thể là một báo cáo, một tệp được tạo ra, một thay đổi mã nguồn, một biểu đồ, một tài nguyên thiết kế hoặc một sản phẩm bàn giao khác có thể xem xét và sử dụng bên ngoài khung chat.
+
+Điều này rất quan trọng vì DeerFlow được thiết kế xoay quanh việc hoàn thành tác vụ, chứ không chỉ tạo câu trả lời. Hệ thống hướng tới việc tạo ra thứ bạn có thể kiểm tra, tinh chỉnh hoặc chuyển giao tiếp.
+
+## Kết nối các khái niệm lại với nhau
+
+Những khái niệm này kết hợp với nhau thành một mô hình thống nhất:
+
+- **Harness** cung cấp runtime.
+- **Skills** cung cấp tính chuyên biệt hóa.
+- **Sandbox** cung cấp môi trường thực thi.
+- **Subagents** cung cấp khả năng phân rã và chạy song song.
+- **Context engineering** giữ cho các tác vụ dài luôn trong tầm kiểm soát.
+- **Memory** bảo toàn tính liên tục hữu ích.
+- **Artifacts** là các đầu ra giúp công việc trở nên hữu hình.
+
+Khi nắm vững mô hình này, việc đọc phần còn lại của tài liệu DeerFlow sẽ trở nên dễ dàng hơn nhiều.
+
+<Cards num={2}>
+  <Cards.Card title="Tại sao chọn DeerFlow" href="/docs/introduction/why-deerflow" />
+  <Cards.Card title="Harness và App" href="/docs/introduction/harness-vs-app" />
+</Cards>

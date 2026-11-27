@@ -1,0 +1,167 @@
+---
+title: Kỹ năng (Skills)
+description: Một kỹ năng không chỉ là một prompt. Đó là một gói năng lực khép kín có thể bao gồm các hướng dẫn có cấu trúc, quy trình từng bước, thực hành tốt nhất theo miền, tài nguyên hỗ trợ và cấu hình công cụ. Kỹ năng được tải theo nhu cầu — chúng chèn nội dung khi tác vụ cần đến và nằm ngoài ngữ cảnh trong các trường hợp khác.
+---
+
+import { Callout, FileTree, Steps } from "nextra/components";
+
+# Kỹ năng (Skills)
+
+<Callout type="info" emoji="🎯">
+  Skills là các gói năng lực hướng tác vụ giúp dạy agent cách thực hiện một lớp
+  công việc cụ thể. Agent nền giữ tính tổng quát; kỹ năng chỉ cung cấp sự chuyên
+  môn hóa khi cần thiết.
+</Callout>
+
+Một kỹ năng không chỉ là một prompt. Đó là một gói năng lực khép kín có thể bao gồm các hướng dẫn có cấu trúc, quy trình từng bước, thực hành tốt nhất theo miền, tài nguyên hỗ trợ và cấu hình công cụ. Kỹ năng được tải theo nhu cầu — chúng chèn nội dung khi tác vụ cần đến và nằm ngoài ngữ cảnh trong các trường hợp khác.
+
+## Một kỹ năng gồm những gì
+
+Mỗi kỹ năng nằm trong một thư mục con riêng dưới `skills/public/` (hoặc `skills/custom/` cho các kỹ năng do người dùng tạo). Thư mục chứa một tệp `SKILL.md` định nghĩa metadata, hướng dẫn và quy trình làm việc của kỹ năng.
+
+<FileTree>
+  <FileTree.Folder name="skills/" defaultOpen>
+    <FileTree.Folder name="public/" defaultOpen>
+      <FileTree.Folder name="deep-research/" defaultOpen>
+        <FileTree.File name="SKILL.md" />
+      </FileTree.Folder>
+      <FileTree.Folder name="data-analysis/">
+        <FileTree.File name="SKILL.md" />
+      </FileTree.Folder>
+      <FileTree.Folder name="chart-visualization/">
+        <FileTree.File name="SKILL.md" />
+      </FileTree.Folder>
+    </FileTree.Folder>
+    <FileTree.Folder name="custom/">
+      <FileTree.File name="(các kỹ năng tùy chỉnh của bạn đặt ở đây)" />
+    </FileTree.Folder>
+  </FileTree.Folder>
+</FileTree>
+
+Tệp `SKILL.md` là định nghĩa chuẩn xác của kỹ năng. Nó được phân tích bởi `skills/parser.py` để trích xuất tên kỹ năng, mô tả, hạng mục, hướng dẫn và mọi dependency hoặc yêu cầu công cụ.
+
+## Các kỹ năng tích hợp sẵn
+
+DeerFlow đi kèm với các kỹ năng công khai sau:
+
+| Kỹ năng                        | Mô tả                                                                             |
+| ------------------------------ | --------------------------------------------------------------------------------- |
+| `deep-research`                | Nghiên cứu nhiều bước với thu thập nguồn, kiểm chứng chéo và đầu ra có cấu trúc   |
+| `data-analysis`                | Khám phá dữ liệu, phân tích thống kê và rút ra nhận định                          |
+| `chart-visualization`          | Tạo biểu đồ và đồ thị từ dữ liệu                                                  |
+| `ppt-generation`               | Tạo slide thuyết trình                                                            |
+| `image-generation`             | Quy trình tạo ảnh bằng AI                                                         |
+| `code-documentation`           | Tự động tạo tài liệu cho mã nguồn                                                 |
+| `newsletter-generation`        | Sáng tạo nội dung bản tin (newsletter)                                            |
+| `podcast-generation`           | Tạo kịch bản và dàn ý podcast                                                     |
+| `academic-paper-review`        | Phân tích bài báo học thuật có cấu trúc                                           |
+| `consulting-analysis`          | Các khung tư vấn và phân tích kinh doanh                                          |
+| `systematic-literature-review` | Phương pháp luận tổng quan tài liệu và tổng hợp                                   |
+| `github-deep-research`         | Nghiên cứu chuyên sâu repository và mã nguồn                                      |
+| `frontend-design`              | Thiết kế frontend và quy trình giao diện người dùng                               |
+| `web-design-guidelines`        | Tiêu chuẩn và đánh giá thiết kế web                                               |
+| `video-generation`             | Lập kế hoạch và tạo nội dung video                                                |
+
+## Vòng đời kỹ năng
+
+<Steps>
+
+### Khám phá và tải
+
+`SkillStorage.load_skills()` trong `skills/storage/` (`LocalSkillStorage` và `UserScopedSkillStorage` theo từng người dùng) quét các thư mục `public/`, `custom/` theo từng người dùng, tích hợp và thư mục cũ dưới đường dẫn kỹ năng đã cấu hình. Nó quét lại đĩa và đọc lại cấu hình extensions trên mỗi lần gọi, vì vậy việc bật hoặc tắt một kỹ năng qua Gateway API có hiệu lực ngay lập tức trong runtime agent đang chạy mà không cần khởi động lại. Trạng thái kỹ năng duy nhất được cache là tầng prompt trong `agents/lead_agent/prompt.py` (danh sách kỹ năng đang bật và phần `<skill_system>` đã kết xuất); mọi thay đổi kỹ năng và `POST /api/skills/reload` đều làm mới nó trong tiến trình xử lý và phát hành một tệp đánh dấu `.extensions_config.json.skills-cache-reset.json` bên cạnh `extensions_config.json` dùng chung, tệp này được mọi tiến trình Gateway khác gắn thư mục đó kiểm tra (tối đa mỗi giây một lần) trước lần dựng prompt tiếp theo. Một lệnh gọi API do đó chạm tới mọi bản sao dùng chung volume; phản hồi tải lại báo `scope: shared_config`, hoặc `scope: process` khi không có sẵn đường dẫn cấu hình extensions.
+
+### Phân tích cú pháp
+
+`parser.py` đọc từng tệp `SKILL.md` và trích xuất metadata có cấu trúc: tên, mô tả, hạng mục, hướng dẫn và mọi yêu cầu công cụ hoặc tài nguyên.
+
+### Quét bảo mật
+
+`security_scanner.py` kiểm tra nội dung kỹ năng để tìm các mẫu tiềm ẩn nguy hiểm trước khi nạp vào ngữ cảnh của agent. Bước này chạy trong quá trình tải kỹ năng để ngăn nội dung kỹ năng độc hại bị chèn vào.
+
+### Cài đặt dependency
+
+`installer.py` xử lý mọi dependency Python hoặc hệ thống do kỹ năng khai báo. Các dependency được cài đặt vào môi trường runtime khi kỹ năng được tải lần đầu.
+
+### Chèn ngữ cảnh
+
+Khi agent được gọi với một kỹ năng cụ thể trong phạm vi áp dụng, hướng dẫn của kỹ năng đó được chèn vào system prompt. Agent sau đó có quyền truy cập vào quy trình làm việc, thực hành tốt nhất và tri thức miền của kỹ năng trong suốt cuộc hội thoại đó.
+
+</Steps>
+
+## Cấu hình
+
+Hệ thống kỹ năng được cấu hình dưới `skills:` trong `config.yaml`:
+
+```yaml
+skills:
+  # Path to skills directory on the host.
+  # Default: ../skills relative to the backend directory.
+  # Uncomment to customize:
+  # path: /absolute/path/to/custom/skills
+
+  # Path where skills are mounted in the sandbox container.
+  # The agent uses this path to access skill files during execution.
+  container_path: /mnt/skills
+```
+
+`container_path` rất quan trọng: nó cho agent biết nơi tìm tài nguyên kỹ năng bên trong sandbox. Harness tự động gắn thư mục skills của host vào đường dẫn container này.
+
+## Bật và tắt kỹ năng
+
+Trạng thái khả dụng của kỹ năng được theo dõi trong `extensions_config.json` (tách biệt với `config.yaml`). Bạn có thể quản lý trạng thái kỹ năng:
+
+- **Qua giao diện DeerFlow App**: bảng kỹ năng cho phép bạn bật và tắt từng kỹ năng.
+- **Qua Gateway API**: `PUT /api/skills/{name}` với nội dung `{"enabled": true}` hoặc `{"enabled": false}` (chỉ dành cho quản trị viên).
+- **Bằng cách chỉnh sửa trực tiếp `extensions_config.json`**.
+
+Vì `load_skills()` đọc lại cấu hình extensions trên mỗi lần gọi, các thay đổi có hiệu lực ngay lập tức — không cần khởi động lại máy chủ.
+
+## Giới hạn kỹ năng theo từng custom agent
+
+Một custom agent có thể bị giới hạn chỉ dùng một tập con kỹ năng cụ thể. Trong cấu hình của agent (lưu tại `agents/{name}/config.yaml`), hãy đặt danh sách `skills`:
+
+```yaml
+# agents/my-researcher/config.yaml
+name: my-researcher
+skills:
+  - deep-research
+  - academic-paper-review
+  # Omit all other skills
+```
+
+- **Bỏ qua hoặc null**: agent tải tất cả các kỹ năng đang bật trên toàn cục.
+- **Danh sách rỗng `[]`**: agent không có kỹ năng nào.
+- **Danh sách nêu tên**: agent chỉ tải những kỹ năng cụ thể đó.
+
+Đối với một custom lead Agent, danh sách tường minh được thực thi ở cả khâu khám phá lẫn hệ thống tệp sandbox. `/mnt/skills` chỉ chứa giao điểm của các kỹ năng được bật toàn cục, hiển thị với người dùng và được Agent cho phép. AIO và E2B thực thi góc nhìn đó cho các lệnh shell và công cụ tệp. Provider cục bộ thực thi nó thông qua các đường dẫn ảo được quản lý cho các công cụ tệp của mình. Một sandbox provider khác phải công bố cùng giao ước đó, nếu không chính sách tường minh sẽ fail-closed trước khi lượt chạy lấy sandbox. Các thay đổi cấu hình agent có hiệu lực ở lượt chạy tiếp theo của thread.
+
+## Tiến hóa kỹ năng (Skill evolution)
+
+DeerFlow bao gồm một tính năng tùy chọn là **skill evolution** cho phép agent tự chủ tạo và cải thiện các kỹ năng trong thư mục `skills/custom/`:
+
+```yaml
+skill_evolution:
+  enabled: false # Set to true to allow agent-managed skill creation
+  moderation_model_name: null # Model for security scanning (null = use default)
+```
+
+<Callout type="warning">
+  Chỉ bật skill evolution trong các môi trường mà bạn tin tưởng đầu ra của
+  agent. Các kỹ năng mới tạo đều được quét bảo mật trước khi tải, nhưng tính
+  năng này cấp cho agent quyền ghi vào thư mục skills.
+</Callout>
+
+## Viết một kỹ năng tùy chỉnh
+
+Để tạo một kỹ năng tùy chỉnh:
+
+1. Tạo một thư mục mới dưới `skills/custom/your-skill-name/`
+2. Thêm tệp `SKILL.md` định nghĩa metadata và hướng dẫn của kỹ năng
+3. Kỹ năng sẽ được tự động khám phá ở lần gọi `load_skills()` tiếp theo
+
+Định dạng `SKILL.md` tuân theo cùng cấu trúc như các kỹ năng tích hợp sẵn. Hãy sử dụng một trong các kỹ năng công khai hiện có làm tài liệu tham khảo cho định dạng mong đợi.
+
+<Cards num={2}>
+  <Cards.Card title="Sandbox" href="/docs/harness/sandbox" />
+  <Cards.Card title="Công cụ (Tools)" href="/docs/harness/tools" />
+</Cards>

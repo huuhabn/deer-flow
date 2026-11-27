@@ -1,0 +1,391 @@
+---
+title: Tài liệu tham khảo
+description: Mọi khóa cấu hình, hằng số, ngoại lệ, trạng thái HTTP, ký hiệu công khai và nội bộ, bài kiểm tra cốt lõi, lỗi upstream được ghim và mục nhật ký thay đổi đằng sau lưu trữ checkpoint hai chế độ.
+---
+
+import { Callout } from "nextra/components";
+
+# Tài liệu tham khảo
+
+Mọi tên gọi, khóa, chuỗi và bài kiểm tra cốt lõi đằng sau `database.checkpoint_channel_mode`. Trang này dùng để tra cứu, không phải để học mô hình; hãy bắt đầu với [Chế độ kênh](/docs/harness/checkpoints/modes) nếu bạn cần các khái niệm.
+
+Các giá trị cột Bằng chứng là các tham chiếu `path:line` tương đối theo kho mã nguồn sử dụng các bí danh bên dưới. Mọi thông tin xuất hiện ở đây đều có thể truy vết tới một trong các dòng đó.
+
+| Bí danh | Đường dẫn |
+| --- | --- |
+| `dbcfg` | `backend/packages/harness/deerflow/config/database_config.py` |
+| `appcfg` | `backend/packages/harness/deerflow/config/app_config.py` |
+| `reload` | `backend/packages/harness/deerflow/config/reload_boundary.py` |
+| `cmode` | `backend/packages/harness/deerflow/runtime/checkpoint_mode.py` |
+| `cstate` | `backend/packages/harness/deerflow/runtime/checkpoint_state.py` |
+| `tstate` | `backend/packages/harness/deerflow/agents/thread_state.py` |
+| `factory` | `backend/packages/harness/deerflow/agents/factory.py` |
+| `client` | `backend/packages/harness/deerflow/client.py` |
+| `worker` | `backend/packages/harness/deerflow/runtime/runs/worker.py` |
+| `agent` | `backend/packages/harness/deerflow/agents/lead_agent/agent.py` |
+| `goalsrc` | `backend/packages/harness/deerflow/runtime/goal.py` |
+| `checkpoint_patches` | `backend/packages/harness/deerflow/checkpoint_patches.py` |
+| `syncprov` | `backend/packages/harness/deerflow/runtime/checkpointer/provider.py` |
+| `asyncprov` | `backend/packages/harness/deerflow/runtime/checkpointer/async_provider.py` |
+| `cacheprov` | `backend/packages/harness/deerflow/runtime/checkpoint_cache/provider.py` |
+| `threads` | `backend/app/gateway/routers/threads.py` |
+| `thread_runs` | `backend/app/gateway/routers/thread_runs.py` |
+| `runs` | `backend/app/gateway/routers/runs.py` |
+| `services` | `backend/app/gateway/services.py` |
+| `deps` | `backend/app/gateway/deps.py` |
+| `context_usage` | `backend/app/gateway/context_usage.py` |
+| `example` | `config.example.yaml` |
+
+Tập hợp phụ thuộc đã khóa được tham chiếu bởi bảng lỗi là `langgraph 1.2.14`, `langgraph-checkpoint 4.3.0` và `langgraph-checkpoint-postgres 3.1.3`.
+
+## Các khóa cấu hình
+
+Mọi khóa `database.*` liên quan đến checkpoint, cùng ràng buộc mà trình tải thực sự thực thi. "Khởi động lại" có nghĩa là tiến trình đang chạy đã chụp giá trị lúc khởi động — đóng băng vào trạng thái tiến trình, biên dịch vào bảng kênh hoặc ràng buộc khi một singleton như checkpointer và bộ nhớ đệm lịch sử của nó được khởi tạo — nên một chỉnh sửa không có hiệu lực cho đến khi tiến trình đó khởi động lại.
+
+| Khóa | Kiểu | Mặc định | Phạm vi | Khởi động lại | Bằng chứng |
+| --- | --- | --- | --- | --- | --- |
+| `database.backend` | `Literal["memory", "sqlite", "postgres"]` | `"memory"` (pydantic); `sqlite` khi khóa vắng mặt trong `config.yaml` | `memory` \| `sqlite` \| `postgres` | Có | `dbcfg:143-146`, `appcfg:67-70`, `appcfg:519-527` |
+| `database.checkpoint_channel_mode` | `CheckpointChannelMode` = `Literal["full", "delta"]` | `"full"` | `full` \| `delta` | Có — đóng băng lần dùng đầu; giá trị khác sau đó ném `CheckpointModeReconfigurationError` | `dbcfg:59`, `dbcfg:147-155`, `cmode:39-45` |
+| `database.checkpoint_delta.snapshot_frequency` | `int` | `10` (`DEFAULT_CHECKPOINT_SNAPSHOT_FREQUENCY`) | `ge=1` (không giới hạn trên) | Có — đóng băng cùng chế độ | `dbcfg:61`, `dbcfg:74-84`, `cmode:53-69` |
+| `database.checkpoint_graph_cache.accessor_graph_max` | `int` | `64` | `ge=1` | Không — có thể hot-reload, đọc lại ở mỗi lần kiểm tra loại bỏ | `dbcfg:96-99`, `services:1133-1138` |
+| `database.checkpoint_cache.type` | `Literal["memory", "redis"]` | `"memory"` | `memory` \| `redis`; `redis` chỉ dành cho async/Gateway | Có — chụp khi dựng checkpointer | `dbcfg:113-116`, `syncprov:181-182`, `asyncprov:250-254` |
+| `database.checkpoint_cache.max_entries` | `int` | `128` | `ge=0`; `0` tắt hoàn toàn bộ nhớ đệm | Có — chụp khi dựng checkpointer | `dbcfg:117-121`, `cacheprov:76-84`, `deps:463` |
+| `database.checkpoint_cache.redis_url` | `str \| None` | `None` | mọi URL redis; khi bỏ trống, `DEER_FLOW_CHECKPOINT_CACHE_REDIS_URL`, rồi `REDIS_URL`, rồi `redis://localhost:6379/0` | Có — chụp khi dựng checkpointer | `dbcfg:122-125`, `cacheprov:19-23` |
+| `database.checkpoint_cache.ttl_seconds` | `int` | `86400` | `ge=0`; `0` tắt hết hạn tường minh | Có — chụp khi dựng checkpointer | `dbcfg:126-135` |
+| `database.checkpoint_cache.key_prefix` | `str` | `""` | mọi chuỗi; rỗng suy xuất mã băm định danh cơ sở dữ liệu | Có — chụp khi dựng checkpointer | `dbcfg:136-139`, `cacheprov:60-64` |
+| `database.checkpoint_delta_snapshot_frequency` (lỗi thời, phẳng) | `int` | không có — chuyển tiếp sang khóa lồng | `ge=1` sau khi di chuyển | Không áp dụng | `dbcfg:218-254` |
+
+### Tác động của từng khóa
+
+- `database.checkpoint_channel_mode` chọn cách lưu trữ kênh `messages`: checkpoint toàn bộ giá trị (`full`) hoặc một sentinel `DeltaChannel` của LangGraph cộng với các writes theo từng bước (`delta`). Nó ảnh hưởng đến mọi thao tác đọc và ghi của một thread.
+- `database.checkpoint_delta.snapshot_frequency` là tần suất mà chế độ delta ghi một snapshot thông điệp đầy đủ sau mỗi N lần ghi theo bước. Cao hơn đồng nghĩa với checkpoint nhỏ hơn và tái tạo chậm hơn. Nó bị bỏ qua trong chế độ `full`.
+- `database.checkpoint_graph_cache.accessor_graph_max` giới hạn số graph truy cập trạng thái thread đã biên dịch mà một tiến trình cache, được đánh khóa theo assistant, chế độ kênh và tần suất snapshot. Khác với chế độ và tần suất, nó không yêu cầu khởi động lại, vì một giới hạn khác chỉ thay đổi thời điểm bộ nhớ đệm loại bỏ, không bao giờ thay đổi ngữ nghĩa graph.
+- `database.checkpoint_cache.*` chỉ cấu hình bộ nhớ đệm lịch sử đã tái tạo của chế độ delta. Nó chỉ phục vụ hiệu năng và không bao giờ bị đóng băng — không có bất biến đúng đắn nào đòi hỏi sự thống nhất xuyên tiến trình, và kết quả giống hệt khi tắt nó — nhưng nó **không thể hot-reload**: đối tượng bộ nhớ đệm được khởi tạo cùng checkpointer lúc khởi động (`deps:463`, `asyncprov:250-254`), bên trong một mục `database` mà `reload` đăng ký là chỉ khởi động (`reload:47`), nên việc thay đổi bất kỳ trường nào trong số này đều cần khởi động lại. Backend memory được giới hạn bởi `max_entries`, backend redis bởi `ttl_seconds` và chính sách maxmemory của chính server.
+- `database.backend` chọn saver phục vụ các thread (`InMemorySaver`, SQLite hoặc Postgres). Ngữ nghĩa chế độ nằm trong bảng kênh đã biên dịch hơn là trong saver, nên cả hai chế độ hoạt động trên cả ba backend.
+
+Văn bản `Field(description=...)` nguyên văn cho hai khóa bị đóng băng đáng đọc một lần, vì nó nêu rõ quy tắc xuyên tiến trình:
+
+```text
+"Checkpoint representation for accumulating channels. 'full' preserves full-value message checkpoints;
+'delta' uses LangGraph DeltaChannel for messages. Restart is required, and all processes sharing one
+checkpoint database must use the same value."
+```
+
+```text
+"DeltaChannel snapshot cadence: a full messages snapshot is stored every N per-step writes
+(higher = smaller checkpoints, slower materialization). Restart is required, and all processes
+sharing one checkpoint database must use the same value."
+```
+
+### Kiểm tra hợp lệ
+
+| Đầu vào | Kết quả | Bằng chứng |
+| --- | --- | --- |
+| `checkpoint_channel_mode` đặt thành bất cứ gì ngoài `full`/`delta` (ví dụ `auto`) | `ValidationError` của pydantic khi tải cấu hình | `backend/tests/test_app_config_reload.py:118-120` |
+| `snapshot_frequency` đặt thành `0` hoặc `-1` | `ValidationError` của pydantic (ràng buộc `ge=1`) | `dbcfg:76`, `backend/tests/test_app_config_reload.py:131-134` |
+| Khóa phẳng lỗi thời đặt thành `0` hoặc `-1` | `ValidationError` của pydantic sau khi giá trị được chuyển tiếp sang khóa lồng | `backend/tests/test_app_config_reload.py:154-157` |
+| Các khóa không xác định dưới `database:` | bị bỏ qua (pydantic `extra="ignore"`), đó là lý do lớp tương thích khóa cũ tồn tại | `dbcfg:224-227` |
+| Cả khóa phẳng và `checkpoint_delta.snapshot_frequency` đều được đặt | khóa lồng thắng, kèm một cảnh báo | `dbcfg:218-240` |
+
+### Khóa phẳng lỗi thời và các cảnh báo di chuyển
+
+Khóa cấp cao nhất cũ `database.checkpoint_delta_snapshot_frequency` vẫn được tôn trọng bởi pydantic `@model_validator(mode="before")` có tên `_migrate_legacy_snapshot_frequency`. Nó ghi log chính xác một trong ba chuỗi sau, tất cả đều hiển thị cho người vận hành:
+
+| Điều kiện | Chuỗi nguyên văn | Bằng chứng |
+| --- | --- | --- |
+| Cả hai khóa đều đặt, `checkpoint_delta` là một dict | `Both database.checkpoint_delta_snapshot_frequency (deprecated) and database.checkpoint_delta.snapshot_frequency are set; the nested key wins.` | `dbcfg:236-238` |
+| `checkpoint_delta` là một đối tượng `CheckpointDeltaConfig` đã được dựng sẵn | `Ignoring deprecated database.checkpoint_delta_snapshot_frequency because database.checkpoint_delta is already set.` | `dbcfg:246-248` |
+| Giá trị cũ được chuyển tiếp | `database.checkpoint_delta_snapshot_frequency is deprecated; use database.checkpoint_delta.snapshot_frequency instead. Carried the legacy value (%r) forward.` | `dbcfg:250-253` |
+
+### Biến môi trường
+
+Không có biến môi trường nào chọn chế độ checkpoint hoặc tần suất của nó. Cả hai chỉ đến từ `config.yaml`. Các biến môi trường duy nhất của tính năng chế độ là các biến dự phòng URL redis của bộ nhớ đệm lịch sử (`DEER_FLOW_CHECKPOINT_CACHE_REDIS_URL`, rồi `REDIS_URL`, rồi `redis://localhost:6379/0`) tại `cacheprov:19-23`. Nội suy `$VAR` trong các giá trị cấu hình được phân giải tập trung bởi `AppConfig.resolve_env_variables()` trước khi `DatabaseConfig` được khởi tạo, nên bản thân `DatabaseConfig` không xử lý biến môi trường (`dbcfg:13-22`, `appcfg:442`).
+
+### Phiên bản cấu hình
+
+Thay đổi schema đi kèm với `config_version 27`; `config.example.yaml` hiện tại là `config_version: 49` và phiên bản bị thiếu được tính là `0` (`example:23`, `appcfg:531-575`). Một `config.yaml` lỗi thời sẽ ghi log:
+
+```text
+Your config.yaml (version %d) is outdated — the latest version is %d. Run `make config-upgrade` to merge new fields into your config.
+```
+
+`make config-upgrade` hợp nhất khóa mới với giá trị mặc định an toàn `full` (`appcfg:570-575`, `backend/tests/test_config_version.py:151-203`). Xem [Cấu hình](/docs/harness/configuration) để biết quy trình nâng cấp chung.
+
+## Hằng số và khóa
+
+| Ký hiệu | Giá trị | Nơi định nghĩa | Bằng chứng |
+| --- | --- | --- | --- |
+| `CheckpointChannelMode` | `Literal["full", "delta"]` | `deerflow.config.database_config` | `dbcfg:59` |
+| `DEFAULT_CHECKPOINT_SNAPSHOT_FREQUENCY` | `10` | `deerflow.config.database_config` | `dbcfg:61` |
+| `INTERNAL_CHECKPOINT_MODE_KEY` | `"__deerflow_checkpoint_channel_mode"` (một khóa `configurable` của `RunnableConfig`) | `deerflow.runtime.checkpoint_mode` | `cmode:18` |
+| `CHECKPOINT_MODE_METADATA_KEY` | `"deerflow_checkpoint_channel_mode"` (một khóa metadata của checkpoint; giá trị được ghi là `"delta"`) | `deerflow.runtime.checkpoint_mode` | `cmode:19`, `cmode:86` |
+| `counters_since_delta_snapshot` | Khóa metadata riêng của LangGraph; một dict chứa `"messages"` được coi là delta ngay cả khi không có dấu hiệu DeerFlow | upstream `langgraph-checkpoint`; phát hiện trong `deerflow.runtime.checkpoint_mode` | `cmode:97-98` |
+
+Ngữ nghĩa dấu hiệu, tại một nơi: `inject_checkpoint_mode(config, mode)` luôn đặt `config["configurable"]["__deerflow_checkpoint_channel_mode"]`. Trong chế độ delta, nó đặt thêm `config["metadata"]["deerflow_checkpoint_channel_mode"] = "delta"`; trong chế độ full, nó **xóa** khóa metadata đó, nên sự vắng mặt đồng nghĩa với full và các checkpoint trước khi có tính năng không cần di chuyển (`cmode:81-88`). Tần suất snapshot cố ý **không** được đóng dấu vào metadata checkpoint, bởi vì hợp đồng dấu hiệu chế độ và ngữ nghĩa di chuyển full-sang-delta không thay đổi theo giá trị tần suất (`cmode:53-60`).
+
+## Ngoại lệ và trạng thái HTTP
+
+| Lớp | Lớp cơ sở | Docstring | Bằng chứng |
+| --- | --- | --- | --- |
+| `CheckpointModeMismatchError` | `RuntimeError` | `"Raised before a full-mode graph reads a Delta checkpoint."` | `cmode:22-23` |
+| `CheckpointModeReconfigurationError` | `RuntimeError` | `"Raised when a process attempts to hot-switch its persistence mode."` | `cmode:26-27` |
+
+Các thông báo nguyên văn được ném ra bởi bộ máy chế độ và các chốt bảo vệ của nó:
+
+| Thông báo (nguyên văn) | Được ném bởi | Bằng chứng |
+| --- | --- | --- |
+| `checkpoint_channel_mode is restart-required and cannot change in a running process` | `freeze_checkpoint_channel_mode` → `CheckpointModeReconfigurationError` | `cmode:44` |
+| `checkpoint_delta.snapshot_frequency is restart-required and cannot change in a running process` | `freeze_checkpoint_snapshot_frequency` → `CheckpointModeReconfigurationError` | `cmode:68` |
+| `snapshot frequency must be positive` | `freeze_checkpoint_snapshot_frequency` → `ValueError`, khi một giá trị không dương lọt qua pydantic | `cmode:63-64` |
+| `Thread requires delta mode; materialize and convert its checkpoints before using full mode.` | `CheckpointModeMismatchError`, từ `raise_if_snapshot_incompatible` và `raise_if_checkpoint_tuple_incompatible`, và lặp lại trong accessor gateway suy giảm | `cmode:123`, `cmode:129`, `services:1229` |
+| `database.checkpoint_cache.type 'redis' is not supported on the sync checkpointer path (TUI/embedded); use 'memory'.` | `ValueError` trong `_wrap_sync_if_delta` | `syncprov:181-182` |
+| `f"Unknown checkpoint cache type: {config.type!r}"` | `ValueError` trong `make_checkpoint_cache` | `cacheprov:102` |
+| `create_deerflow_agent does not support checkpoint_channel_mode='delta' with a checkpointer: persisted graphs built here bypass checkpoint mode marker injection and the fail-closed compatibility gate (see deerflow.runtime.checkpoint_mode), so a mixed-mode store would silently corrupt thread state.  Use the guarded application paths (make_lead_agent or DeerFlowClient) for delta persistence; delta without a checkpointer is ephemeral and allowed.` | `ValueError` trong `create_deerflow_agent` | `factory:135-141` |
+
+### Ánh xạ trạng thái HTTP
+
+Chỉ router threads mới import các lỗi này. Nó đăng ký tuple cổng `_CHECKPOINT_MODE_ERRORS = (CheckpointModeMismatchError, CheckpointModeReconfigurationError)` (`threads:82`) và ánh xạ như sau. Thân phản hồi là mặc định `{"detail": "<string>"}` của FastAPI.
+
+| Điều kiện | Trạng thái | `detail` | Bằng chứng |
+| --- | --- | --- | --- |
+| `CheckpointModeMismatchError` | `409` | `f"Thread {thread_id}: {exc}"`, tức là `Thread <thread_id>: Thread requires delta mode; materialize and convert its checkpoints before using full mode.` | `threads:105-106` |
+| `CheckpointModeReconfigurationError` | `503` | `str(exc)` | `threads:107` |
+
+Router nêu rõ lý do: một sự không khớp nghĩa là các checkpoint đã lưu của thread xung đột với chế độ đã đóng băng của tiến trình (người vận hành có thể xử lý, 409); một sự tái cấu hình nghĩa là bản thân tiến trình đang ở giữa quá trình chuyển đổi chế độ (tạm thời, 503) (`threads:99-102`). Nửa `503` mang tính phòng thủ — không có gì trong các route này có thể ném ra nó. Các hàm trợ giúp đóng băng chỉ được gọi bởi khởi động Gateway (`deps:451-452`), `agent:835,839` và `client:230-231`, và không có route state, history hay thread nào dựng agent: một chỉnh sửa `checkpoint_channel_mode` bị chèn đè lên bởi run worker (`worker:1018-1019`, ưu tiên tại `agent:831-835`) và bị bỏ qua cho đến khi khởi động lại, còn một chỉnh sửa `snapshot_frequency` làm phiên chạy tiếp theo thất bại với thông báo đó (`worker:1450-1462`) thay vì trả về một mã trạng thái.
+
+### Các route trả về 409
+
+| Route | Handler | Ghi chú | Bằng chứng |
+| --- | --- | --- | --- |
+| `GET /api/threads/{thread_id}` | `get_thread` | được kiểm tra trước `404 Thread <id> not found` | `threads:1276,1291-1292,1298-1299,1303` |
+| `GET /api/threads/{thread_id}/state` | `get_thread_state` | | `threads:1446,1454-1455,1458-1459` |
+| `POST /api/threads/{thread_id}/state` | `update_thread_state` | một `checkpoint_id` do client cung cấp cũ hơn head được áp dụng như một delta fork không có tuyến tính hóa — xem [Fork được chấp nhận, không bị từ chối](/docs/harness/checkpoints/resume-and-rollback#fork-được-chấp-nhận-không-bị-từ-chối) | `threads:1495,1559-1560` |
+| `POST /api/threads/{thread_id}/history` | `get_thread_history` | | `threads:1695,1715-1716,1907-1908` |
+| `POST /api/threads/{thread_id}/branches` | `branch_thread` → `_branch_thread_with_reservation` | phần detail nêu tên id của thread nguồn; không có bài kiểm tra nào ghim route này | `threads:953,231-232,298-299,1105-1106` |
+| `POST /api/threads/{thread_id}/compact` | `compact_thread` | `409` cũng được trả về khi nén bị tắt; không có bài kiểm tra nào ghim route này | `threads:1399,1413-1414,1429-1430,1431-1432` |
+
+### Các route nơi sự không khớp thất bại bất đồng bộ
+
+| Route | Phản hồi tức thì | Payload lỗi | Bằng chứng |
+| --- | --- | --- | --- |
+| `POST /api/threads/{thread_id}/runs` | bản ghi chạy `200`, không có cổng kiểm tra trước — nhưng `500` khi luồng run-event của thread rỗng, nên `ensure_checkpoint_history_seeded` tái tạo head bên trong `start_run` trước | bản ghi chạy sau đó có `status: error` và văn bản không khớp làm `error` | `thread_runs:945-960`, `worker:1018-1030,1044-1047`, `worker:1450-1462`, `services:1503-1520,2055` |
+| `POST /api/threads/{thread_id}/runs/stream` | `200` `text/event-stream` | một khung `event: error` có `data` là `{"message": <mismatch text>, "name": "CheckpointModeMismatchError"}` | `worker:1466-1472`, `services:2374-2378` |
+| `POST /api/threads/{thread_id}/runs/wait` | JSON `200`, không bao giờ `409` | `{"status": "error", "error": "Thread requires delta mode; materialize and convert its checkpoints before using full mode.", "__error__": {"error": "RunError", "message": "Thread requires delta mode; materialize and convert its checkpoints before using full mode."}}` | `thread_runs:1018-1076` |
+| `POST /api/runs/stream`, `POST /api/runs/wait` (không trạng thái) | như trên | cùng khung lỗi SSE hoặc thân wait `{"status", "error", "__error__"}` | `runs:59-91` |
+
+Phản hồi wait vẫn là HTTP `200`. Python SDK gốc mặc định `raise_error=True` và ném ra ngoại lệ với `RunError: <mismatch text>` khi thấy `__error__`; truyền `raise_error=False` để nhận thân JSON và kiểm tra `status`, `error` và `__error__`.
+
+### Các route không có ánh xạ chế độ
+
+| Route | Hành vi thực tế | Bằng chứng |
+| --- | --- | --- |
+| `POST /api/threads/{thread_id}/runs/regenerate/prepare` | `500` với `detail: "Failed to read latest checkpoint"` — việc dựng accessor nằm ngoài mọi khối `try` | `thread_runs:747,749-752` |
+| cùng route, quét dòng dõi/lịch sử | `500` với `detail: "Failed to inspect checkpoint history"` | `thread_runs:679-681` |
+| `POST /api/threads/{thread_id}/runs/edit-regenerate/prepare` | hai đường dẫn `500` tương tự | `thread_runs:838-841`, `thread_runs:633-697` |
+| `POST /api/threads/{thread_id}/runs`, `/runs/stream`, `/runs/wait`, và các route không trạng thái `/api/runs/*`, khi luồng run-event của thread rỗng và một checkpoint head tồn tại | `500`: `ensure_checkpoint_history_seeded` đọc head đó qua accessor có cổng bảo vệ trước khi tiếp nhận, và `start_run` chỉ ánh xạ `ConflictError` (`409`) và `UnsupportedStrategyError` (`501`) | `services:1503-1520`, `services:2055`, `services:2126-2129` |
+| `GET /api/threads/{thread_id}/token-usage` | `200` với `context_usage: null` và chỉ một dòng log cảnh báo | `context_usage.py:73-78`, `thread_runs:1872-1873` |
+| `GET` / `PUT` / `DELETE /api/threads/{thread_id}/goal` | hoàn toàn không có cổng bảo vệ: gọi thô `checkpointer.aget_tuple` / `aput` trên `channel_values["goal"]` | `threads:1329-1383`, `goalsrc:442-453,468-477,480-542` |
+| `DELETE /api/threads/{thread_id}`, `POST /search`, `PATCH`, `POST /move` | chỉ tác động metadata store, nên mù chế độ | `threads:706,1173,1216,1255` |
+
+### Không có bề mặt báo cáo
+
+Không có trường health, readiness, features, capabilities hay console nào báo cáo chế độ hoặc tần suất. Cũng không có response model, header hay trường sự kiện nào mang nó: các header SSE tùy chỉnh duy nhất là `Cache-Control`, `Connection`, `X-Accel-Buffering` và `Content-Location`. Chế độ chỉ được tiêu thụ ở phía server, thông qua `app.state.checkpoint_channel_mode`, `app.state.checkpoint_snapshot_frequency` và `RunContext` (`deps:451-452,767-768`, `services:1093,1283-1312`). Một ngoại lệ tiềm ẩn là `metadata` phản hồi trên `GET /api/threads/{thread_id}` và trên `POST /api/threads/{thread_id}/history` lọc bỏ các khóa nội bộ khác nhưng không lọc bỏ dấu hiệu delta hay `counters_since_delta_snapshot`, nên chúng có thể đi qua tới client (`threads:1308-1315`, `threads:1890-1900`). Khung SSE `metadata` chỉ mang `{"run_id", "thread_id"}` (`worker:1067-1074`). Xem [Khả năng quan sát](/docs/harness/checkpoints/observability).
+
+## Các ký hiệu công khai
+
+Các đường dẫn import mà bên tiêu thụ có thể tin cậy. Mọi thứ liệt kê ở đây là một import Python; các hợp đồng route nằm trong mục ánh xạ trạng thái HTTP ở trên.
+
+| Ký hiệu | Đường dẫn import | Vai trò | Bằng chứng |
+| --- | --- | --- | --- |
+| `CheckpointChannelMode` | `deerflow.config.database_config` | literal chế độ | `dbcfg:59` |
+| `DEFAULT_CHECKPOINT_SNAPSHOT_FREQUENCY` | `deerflow.config.database_config` | tần suất mặc định, `10` | `dbcfg:61` |
+| `CheckpointDeltaConfig` | `deerflow.config.database_config` | model tinh chỉnh delta (`snapshot_frequency`) | `dbcfg:64` |
+| `CheckpointGraphCacheConfig` | `deerflow.config.database_config` | model giới hạn bộ nhớ đệm graph (`accessor_graph_max`) | `dbcfg:86` |
+| `CheckpointCacheConfig` | `deerflow.config.database_config` | model chính sách bộ nhớ đệm lịch sử | `dbcfg:103` |
+| `DatabaseConfig` | `deerflow.config.database_config` | toàn bộ mục `database:` | `dbcfg:142` |
+| `resolve_checkpoint_graph_cache_max(database_config, field_name, default)` | `deerflow.config.database_config` | trình đọc giới hạn có thể hot-reload linh hoạt | `dbcfg:45-57` |
+| `INTERNAL_CHECKPOINT_MODE_KEY` | `deerflow.runtime.checkpoint_mode` | khóa configurable | `cmode:18` |
+| `CHECKPOINT_MODE_METADATA_KEY` | `deerflow.runtime.checkpoint_mode` | khóa metadata của checkpoint | `cmode:19` |
+| `CheckpointModeMismatchError` | `deerflow.runtime.checkpoint_mode` | lỗi chéo chế độ đóng an toàn | `cmode:22` |
+| `CheckpointModeReconfigurationError` | `deerflow.runtime.checkpoint_mode` | lỗi vi phạm yêu cầu khởi động lại | `cmode:26` |
+| `frozen_checkpoint_channel_mode()` | `deerflow.runtime.checkpoint_mode` | đọc chế độ đã đóng băng hoặc `None` | `cmode:34-36` |
+| `freeze_checkpoint_channel_mode(mode)` | `deerflow.runtime.checkpoint_mode` | đóng băng ở lần gọi đầu, từ chối thay đổi | `cmode:39-45` |
+| `frozen_checkpoint_snapshot_frequency()` | `deerflow.runtime.checkpoint_mode` | đọc tần suất đã đóng băng hoặc `None` | `cmode:48-50` |
+| `freeze_checkpoint_snapshot_frequency(n)` | `deerflow.runtime.checkpoint_mode` | đóng băng tần suất; `ValueError` nếu không dương | `cmode:53-69` |
+| `resolve_checkpoint_snapshot_frequency(n=None)` | `deerflow.runtime.checkpoint_mode` | tường minh → đã đóng băng → mặc định | `cmode:72-78` |
+| `inject_checkpoint_mode(config, mode)` | `deerflow.runtime.checkpoint_mode` | đóng dấu khóa configurable và dấu hiệu metadata | `cmode:81-88` |
+| `checkpoint_metadata_uses_delta(metadata)` | `deerflow.runtime.checkpoint_mode` | phát hiện dấu hiệu/counters | `cmode:91-98` |
+| `checkpoint_tuple_uses_delta(tuple)` | `deerflow.runtime.checkpoint_mode` | phát hiện cấp tuple | `cmode:101-104` |
+| `state_snapshot_uses_delta(snapshot)` | `deerflow.runtime.checkpoint_mode` | phát hiện cấp snapshot | `cmode:107-111` |
+| `raise_if_snapshot_incompatible(snapshot, mode)` | `deerflow.runtime.checkpoint_mode` | cổng đọc | `cmode:114-123` |
+| `raise_if_checkpoint_tuple_incompatible(tuple, mode)` | `deerflow.runtime.checkpoint_mode` | cổng tuple thô | `cmode:126-129` |
+| `ensure_checkpoint_mode_compatible(checkpointer, config, mode)` | `deerflow.runtime.checkpoint_mode` | cổng tiền-ghi đồng bộ | `cmode:132-140` |
+| `aensure_checkpoint_mode_compatible(checkpointer, config, mode)` | `deerflow.runtime.checkpoint_mode` | cổng tiền-ghi bất đồng bộ | `cmode:143-146` |
+| `ThreadState` | `deerflow.agents.thread_state` | schema trạng thái chế độ full | `tstate:280` |
+| `DeltaThreadState` | `deerflow.agents.thread_state` | schema delta ở tần suất mặc định | `tstate:396-397,423-426` |
+| `delta_messages_field(snapshot_frequency=DEFAULT_CHECKPOINT_SNAPSHOT_FREQUENCY)` | `deerflow.agents.thread_state` | `Annotated[list[AnyMessage], DeltaChannel(merge_message_writes, snapshot_frequency=…)]` | `tstate:385-390` |
+| `DELTA_MESSAGES_FIELD` | `deerflow.agents.thread_state` | trường delta tần suất mặc định cấp module | `tstate:393` |
+| `merge_message_writes(state, writes)` | `deerflow.agents.thread_state` | reducer tương đương `add_messages` trong thời gian tuyến tính | `tstate:328-382` |
+| `get_thread_state_schema(mode, snapshot_frequency=None)` | `deerflow.agents.thread_state` | `ThreadState` cho non-delta, schema delta được cache trong trường hợp ngược lại | `tstate:416-419` |
+| `adapt_state_schema_for_mode(schema, mode, snapshot_frequency=None)` | `deerflow.agents.thread_state` | điều chỉnh schema middleware/trạng thái | `tstate:437-440` |
+| `normalize_middleware_state_schemas(middleware, mode, snapshot_frequency=None)` | `deerflow.agents.thread_state` | danh sách middleware với các bản sao `state_schema` đã điều chỉnh | `tstate:454-467` |
+| `THREAD_STATE_REDUCER_FIELDS` | `deerflow.agents.thread_state` | frozenset các kênh reducer (bao gồm `"messages"`), dùng để quyết định việc bọc `Overwrite` | `tstate:400-413`, `threads:1065-1066` |
+| `create_deerflow_agent(..., checkpoint_channel_mode="full", checkpoint_snapshot_frequency=None, ...)` | `deerflow.agents.factory` | agent factory công khai; delta kèm checkpointer bị từ chối | `factory:66-77`, `factory:135-141` |
+| `CheckpointStateAccessor`, `build_state_mutation_graph` | `deerflow.runtime` (xuất lại ở gói) | điểm nghẽn accessor và graph đột biến | `deerflow/runtime/__init__.py:8,21-22` |
+| `ThreadState`, `DeltaThreadState`, `SandboxState` | `deerflow.agents` (xuất lại ở gói) | các schema trạng thái được xuất lười | `agents/__init__.py:14-16,40-47` |
+| `CheckpointStateAccessor.bind(graph, checkpointer, *, store=None, mode="full")` | `deerflow.runtime.checkpoint_state` | ràng buộc graph, saver và chế độ | `cstate:134-154` |
+| `build_state_mutation_graph(as_node, mode, state_schema=None, *, snapshot_frequency=None)` | `deerflow.runtime.checkpoint_state` | graph ghi chỉ-trạng-thái cho các ghi nhận kiểu `Overwrite` | `cstate:59-89` |
+| `validate_state_mutation_node(as_node)` | `deerflow.runtime.checkpoint_state` | từ chối tên nút mà LangGraph không thể biên dịch; request model của `POST /api/threads/{thread_id}/state` chạy nó trên `as_node` | `cstate:37-56`, `threads:601-609` |
+
+<Callout type="warning">
+  Trong chế độ delta, một lần đọc saver thô chỉ thấy các sentinel, không thấy thông điệp. Bên tiêu thụ phải đọc
+  trạng thái thông qua `CheckpointStateAccessor` thay vì gọi trực tiếp checkpointer;
+  docstring của accessor nêu rõ điều này một cách tường minh.
+</Callout>
+
+## Các ký hiệu nội bộ
+
+Đây là các chi tiết triển khai. Không import chúng, và không xây dựng dựa trên tên gọi hay hình dạng của chúng.
+
+| Ký hiệu | Tại sao không phải API | Bằng chứng |
+| --- | --- | --- |
+| `_frozen_checkpoint_channel_mode`, `_frozen_checkpoint_snapshot_frequency` | các biến toàn cục module, chỉ chạm tới qua các hàm trợ giúp freeze/frozen; các bài kiểm tra monkeypatch chúng | `cmode:30-31`, `backend/tests/conftest.py:96-111` |
+| `_delta_thread_state_schema` | trình dựng nội bộ gắn decorator `@cache`; sinh ra `DeltaThreadState_f{freq}` | `tstate:422-434` |
+| `_adapt_state_schema_for_delta` | trình điều chỉnh nội bộ gắn decorator `@cache`; sinh ra `Delta{module_underscored}_{Name}_f{freq}` | `tstate:443-451` |
+| `_resolve_snapshot_frequency` | trình phân giải import lười nội bộ | `tstate:25-33` |
+| `_STATE_ACCESSOR_GRAPH_CACHE_MAX` | hằng số dự phòng trong mã `64`, chỉ dùng khi giá trị cấu hình không dùng được | `services:1127,1133-1138` |
+| `_RawCheckpointReadAccessor`, `_RawCheckpointSnapshot` | dự phòng chỉ-đọc chế độ full bị suy giảm | `services:1199-1263` |
+| `_checkpoint_mode_http_error`, `_CHECKPOINT_MODE_ERRORS` | ánh xạ HTTP nội bộ của router | `threads:82,96-107` |
+| `_wrap_sync_if_delta` | nội bộ của sync provider | `syncprov:164-192` |
+| `_migrate_legacy_snapshot_frequency` | trình kiểm tra pydantic `mode="before"`, gắn nhãn `-- Legacy key migration (not user-configured) --` | `dbcfg:216-254` |
+| `_finish_state_mutation` | nút ghi no-op | `cstate:32-33` |
+
+## Các bài kiểm tra cốt lõi
+
+Các bài kiểm tra mà người đọc có thể chạy hoặc trích dẫn làm hợp đồng thực thi. Tất cả các đường dẫn đều nằm dưới `backend/tests/`.
+
+### Cổng chế độ, đóng băng và cấu hình
+
+- `test_checkpoint_mode.py` (đóng băng, phát hiện, cổng) — module được đặt tên là cổng chế độ trong `backend/packages/harness/deerflow/runtime/AGENTS.md:133`
+- `test_checkpoint_mode.py::test_yaml_mode_change_is_rejected_when_graph_is_reconstructed`
+- `test_checkpoint_mode.py::test_delta_mode_accepts_plain_full_checkpoint`
+- `test_checkpoint_mode.py::test_gateway_runtime_rejects_mode_different_from_frozen_process`
+- `test_threads_checkpoint_mode.py` (hành vi chế độ cấp router)
+- `test_threads_checkpoint_mode.py::test_delta_snapshot_frequency_controls_snapshot_cadence`
+- `test_gateway_checkpoint_mode.py` (tương đương hai chế độ đầu-cuối)
+- `test_app_config_reload.py::test_checkpoint_channel_mode_rejects_unknown_value`
+- `test_config_version.py` (di chuyển phiên bản cấu hình)
+
+### Tái tạo, hình dạng lưu trữ và di chuyển
+
+- `test_delta_channel_checkpointers.py::test_full_to_delta_migration_replays_on_same_thread`
+- `test_delta_channel_checkpointers.py::test_materialization_is_deterministic_and_message_ids_are_stable`
+- `test_delta_channel_checkpointers.py::test_delta_storage_shape_and_snapshot_cadence`
+- `test_delta_channel_checkpointers.py::test_non_delta_writers_preserve_delta_messages_and_markers`
+- `test_delta_channel_checkpointers.py::test_long_chain_history_survives_pagination`
+- `test_delta_channel_checkpointers.py::test_parallel_superstep_replay_matches_live_write_order`
+- `test_delta_channel_state.py::test_mode_selects_expected_state_schema`
+- `test_delta_channel_state.py::test_compiled_delta_graph_bakes_configured_snapshot_frequency`
+- `test_delta_channel_state.py::test_production_message_forms_keep_assigned_ids_across_delta_replay`
+- `test_delta_channel_state.py::test_delta_normalization_compiles_stable_channel_without_mutating_middleware`
+
+`test_long_chain_history_survives_pagination` và `test_parallel_superstep_replay_matches_live_write_order` khẳng định vô điều kiện các hợp đồng chạy lại đúng đắn và thất bại nếu một trong hai lỗi upstream quay trở lại.
+
+### Bộ nhớ đệm lịch sử
+
+- `test_cached_history_saver.py::test_composition_matches_full_walk_and_avoids_it`
+- `test_cached_history_saver.py::test_latest_config_caches_under_resolved_checkpoint_id`
+- `test_cached_history_saver.py::test_recursive_resolve_caches_intermediate_levels`
+- `test_cached_history_saver.py::test_deep_cold_chain_delegates_one_inner_walk_at_depth_limit`
+- `test_cached_history_saver.py::test_cold_resolve_never_delegates_to_inner_history`
+- `test_cached_history_saver.py::test_sync_cold_resolve_never_delegates_to_inner_history`
+- `test_cached_history_saver.py::test_snapshot_parent_composes_without_parent_history_lookup`
+- `test_cached_history_saver.py::test_root_checkpoint_history_is_empty_writes`
+- `test_cached_history_saver.py::test_eviction_falls_back_to_walk_but_stays_correct`
+- `test_cached_history_saver.py::test_sync_path_matches_async`
+- `test_cached_history_saver.py::test_stats_expose_composition_counters`
+- `test_cached_history_saver.py::test_adelete_thread_purges_only_that_threads_cache_entries`
+- `test_cached_history_saver.py::test_sync_delete_thread_purges_cache_entries`
+- `test_cached_history_saver.py::test_prune_purges_rewritten_threads_cache_entries`
+- `test_cached_history_saver.py::test_delete_for_runs_delegates_without_cache_purge`
+- `test_cached_history_saver_integration.py::test_sequential_run_composes_without_inner_walks`
+- `test_cached_history_saver_integration.py::test_cache_disabled_parity`
+- `test_cached_history_saver_integration.py::test_branch_divergence_no_cross_contamination`
+- `test_cached_history_saver_integration.py::test_interrupt_resume_appended_head_writes`
+- `test_cached_history_saver_integration.py::test_eviction_only_costs_performance`
+- `test_cached_history_saver_integration.py::test_rollback_supersede_does_not_pollute`
+- `test_cached_history_saver_integration.py::test_full_to_delta_migration_under_cache_states`
+
+### Tuyến tính hóa resume và rollback
+
+- `test_run_worker_delta_resume.py::test_linearizes_a_delta_resume_onto_the_head`
+- `test_run_worker_delta_resume.py::test_linearization_restores_all_selected_state_and_clears_newer_channels`
+- `test_run_worker_delta_resume.py::test_linearized_resume_preserves_selected_checkpoint_agent_binding`
+- `test_run_worker_delta_resume.py::test_regenerating_in_a_branched_thread_does_not_resurrect_the_old_answer`
+- `test_run_worker_delta_resume.py::test_run_agent_streams_from_the_linearized_delta_resume`
+- `test_run_worker_delta_resume.py::test_run_agent_serializes_resume_preparation_with_checkpoint_writes`
+- `test_run_worker_delta_resume.py::test_cancelled_delta_resume_rolls_back_to_pre_linearization_head`
+- `test_run_worker_delta_resume.py::test_full_mode_keeps_the_fork`
+- `test_run_worker_delta_resume.py::test_ordinary_run_without_a_checkpoint_selector_is_untouched`
+- `test_run_worker_delta_resume.py::test_selecting_the_head_is_already_linear`
+- `test_run_worker_delta_resume.py::test_unmaterializable_resume_state_fails_closed`
+- `test_run_worker_rollback.py::test_rollback_linearizes_delta_restore_onto_cancelled_head`
+- `test_run_worker_rollback.py::test_rollback_linearizes_delta_restore_sqlite_reopen`
+- `test_run_worker_rollback.py::test_rollback_restores_pre_run_pending_writes_for_delta_checkpoints`
+- `test_run_worker_rollback.py::test_rollback_preserves_middleware_contributed_channels[delta]`
+- `test_run_worker_rollback.py::test_rollback_preserves_agent_binding_for_manual_compaction[delta]`
+- `test_run_worker_rollback.py::test_run_agent_marks_rollback_unusable_when_capture_fails`
+
+### Lưu giữ
+
+- `test_checkpoint_retention_contract.py::test_growth_baseline_full_vs_delta`
+- `test_checkpoint_retention_contract.py::test_deleting_branch_ancestor_breaks_lineage_loudly`
+- `test_checkpoint_retention_contract.py::test_deleting_explicit_resume_target_breaks_resume`
+- `test_checkpoint_retention_contract.py::test_pending_writes_are_retained_state_not_garbage`
+- `test_checkpoint_retention_contract.py::test_leaf_duration_checkpoint_deletion_is_safe`
+- `test_checkpoint_retention_contract.py::test_leaf_sibling_branch_deletion_is_safe`
+
+### Bản vá
+
+- `test_checkpoint_patches.py::test_binop_overwrite_patch_is_active`
+- `test_checkpoint_patches.py::test_binop_overwrite_patch_stands_down_when_upstream_fixed`
+
+## Các lỗi upstream được ghim
+
+Trạng thái tại tập hợp đã khóa (`langgraph 1.2.14`, `langgraph-checkpoint 4.3.0`, `langgraph-checkpoint-postgres 3.1.3`). Các lỗi chạy lại đã sửa đều có các cổng hồi quy vô điều kiện; các lỗi vẫn đang mở giữ nguyên cách xử lý cục bộ đã được tài liệu hóa.
+
+| id | Loại / trạng thái | Kịch bản gây lỗi | Xử lý cục bộ | Phiên bản được ghim | Bằng chứng |
+| --- | --- | --- | --- | --- | --- |
+| `#4380` | Vấn đề DeerFlow; đã vá cục bộ | Một ghi nhận kiểu thay thế vào một kênh `BinaryOperatorAggregate` kiểu Union rỗng lưu lớp bọc `Overwrite`; lần đọc tiếp theo bị sập với `TypeError: 'Overwrite' object is not subscriptable` | Bản vá bảo vệ bằng phép thăm dò trong `checkpoint_patches.py`; các bài kiểm tra bản vá; các điểm neo nhánh/cập nhật trạng thái trong `test_threads_router.py` | `langgraph 1.2.9` | `checkpoint_patches:91-107`, `backend/tests/test_checkpoint_patches.py:31-95` |
+| `#8526` (sửa upstream `#8384`), cộng thêm postgres `#8535` | PR upstream langgraph; hợp nhất 2026-08-07; đã sửa trong `langgraph-checkpoint` 4.2.0 | Sau khi chuyển một thread từ `BinaryOperatorAggregate` sang `DeltaChannel`, ghi nhận đầu tiên sau di chuyển sống sót qua giá trị trả về của `invoke` trực tiếp nhưng biến mất khỏi mọi lần đọc sau đó; trên postgres, khi không có seed, quá trình duyệt chạy tới gốc và chạy lại mọi thứ | Đã xóa bản vá `InMemorySaver` cục bộ; mức phiên bản phụ thuộc tối thiểu `langgraph-checkpoint>=4.3.0,<5.0`; cổng hồi quy `test_delta_channel_checkpointers.py::test_full_to_delta_migration_replays_on_same_thread`; không được thêm lại bản vá saver có kiểm tra phiên bản | `langgraph-checkpoint 4.3.0` | `checkpoint_patches:11-17`, `backend/packages/harness/pyproject.toml:50-54`, `CHANGELOG.md:3040-3048` |
+| `#8382` | Vấn đề upstream langgraph; được sửa bởi PR `#8544` trong `langgraph-checkpoint` 4.3.0 | Thứ tự chạy lại delta phân kỳ khỏi thứ tự thực thi trực tiếp cho các writes song song cùng superstep: `invoke` trực tiếp trả về `[a..h]` sắp xếp theo đường dẫn, trong khi các phiên bản bị ảnh hưởng chạy lại một hoán vị thuần túy như `[f,b,g,h,a,c,d,e]`; đã tái hiện trên memory, sqlite và postgres | Mức phiên bản phụ thuộc tối thiểu `langgraph-checkpoint>=4.3.0,<5.0`; cổng hồi quy vô điều kiện `test_delta_channel_checkpointers.py::test_parallel_superstep_replay_matches_live_write_order` | `langgraph-checkpoint 4.3.0` | `test_delta_channel_checkpointers.py:427-443` |
+| `#8448` | Vấn đề upstream langgraph; được sửa bởi PR `#8556` trong `langgraph-checkpoint-postgres` 3.1.3 | `PostgresSaver.get_delta_channel_history` làm hỏng vĩnh viễn con trỏ duyệt khi checkpoint đích không nằm trong trang phân trang đầu tiên, nên các checkpoint cũ hydrate thành rỗng; chỉ Postgres phân trang lượt quét stage-1 | Mức phiên bản phụ thuộc tối thiểu `langgraph-checkpoint-postgres>=3.1.3,<3.2`; cổng hồi quy vô điều kiện `test_delta_channel_checkpointers.py::test_long_chain_history_survives_pagination` đối chiếu với oracle `InMemorySaver` | `langgraph-checkpoint-postgres 3.1.3` | `test_delta_channel_checkpointers.py:392-408` |
+| `#8548` | PR upstream langgraph; **đang mở**; sửa upstream `#8443`, với vấn đề liên quan `#8551` vẫn đang chờ nó | Không chạy lại nhánh bị bỏ rơi vào một fork `DeltaChannel` | Trong khi chưa hợp nhất, không thể gỡ bỏ phép tuyến tính hóa cục bộ: `_linearize_delta_checkpoint_resume` được giữ lại | `langgraph 1.2.9` | `worker:2267-2279`, `test_run_worker_delta_resume.py::test_linearizes_a_delta_resume_onto_the_head` |
+| `#4458` | Vấn đề DeerFlow; triệu chứng người dùng thấy của lỗi fork | Tạo lại (regenerate) trong một thread đã phân nhánh làm hồi sinh thông điệp trợ lý cũ bên cạnh thông điệp mới sau khi tải lại; tái hiện trên postgres, sqlite và in-memory saver, và nó cũng làm hỏng lịch sử nhánh khi các hàng khởi tạo dùng chung một run id | Tuyến tính hóa cộng với các run id khởi tạo theo từng lượt; `test_run_worker_delta_resume.py::test_regenerating_in_a_branched_thread_does_not_resurrect_the_old_answer` | `langgraph 1.2.9` | `worker:2267-2289`, `test_run_worker_delta_resume.py:204` |
+| `#4189` mục 3 | Thảo luận thiết kế DeerFlow | Lưu giữ và xóa các hàng checkpoint; những gì có thể xóa | `backend/docs/checkpoint-retention-contract.md`, `backend/tests/test_checkpoint_retention_contract.py`, `backend/app/gateway/checkpoint_retention.py`; dọn dẹp có giới hạn chạy lúc tiếp nhận bền vững trước các lần đọc checkpoint, bảo vệ các lựa chọn tường minh và chỉ xóa lá duration ở cuối gốc | — | `checkpoint_retention.py`, `backend/docs/checkpoint-retention-contract.md:31-77` |
+| `#3859` (đánh giá) | Tham chiếu đánh giá DeerFlow | Một ghi nhận tiêu đề bị ngắt phải tăng `channel_versions["title"]` và khai báo nó trong `new_versions`, nếu không các database saver sẽ bỏ rơi blob | `backend/tests/test_run_worker_rollback.py:3501-3504` ghim hình dạng | — | `backend/tests/test_run_worker_rollback.py:3501-3504` |
+
+Xem [Vận hành Checkpoint](/docs/harness/checkpoints/operations) để biết bản vá còn lại làm gì và mức phiên bản phụ thuộc tối thiểu được thực thi ra sao, và [Khắc phục sự cố](/docs/harness/checkpoints/troubleshooting) để biết triệu chứng mà mỗi lỗi gây ra cho người dùng.
+
+## Nhật ký thay đổi (Tháng 6 đến tháng 9 năm 2026)
+
+Các pull request có mục nhật ký thay đổi liên quan đến lưu trữ checkpoint hai chế độ. Các mục tiếng Anh dưới `## [Unreleased]` tích lũy hướng tới cột mốc 2.1.0; các mục `## [2.0.0]` thuộc bản phát hành 2026-06-15. Cột mục nêu tên mục nhật ký thay đổi mà mỗi mục nằm dưới.
+
+| PR | Mục nhật ký thay đổi | Thay đổi |
+| --- | --- | --- |
+| [#4516](https://github.com/bytedance/deer-flow/pull/4516) | `### ⚠ Breaking changes` | Khóa cấu hình đã chuyển từ `database.checkpoint_delta_snapshot_frequency` sang `database.checkpoint_delta.snapshot_frequency`, và mặc định đổi từ `1000` xuống `10`. Giá trị cấp cao nhất cũ vẫn được tôn trọng kèm cảnh báo lỗi thời và một khóa lồng tường minh sẽ thắng. Các thread giờ chụp snapshot thường xuyên hơn 100 lần trong chế độ delta; đặt `…snapshot_frequency: 1000` tường minh để giữ tần suất trước đó. |
+| [#4292](https://github.com/bytedance/deer-flow/pull/4292) | `### Added` | Lưu trữ checkpoint hai chế độ với LangGraph `DeltaChannel` cắt giảm lưu trữ thread từ O(N²) xuống gần tuyến tính cho các phiên chạy nghiên cứu và lập trình dài. |
+| [#4638](https://github.com/bytedance/deer-flow/pull/4638) | `### Added` | Bộ nhớ đệm lịch sử checkpoint chế độ delta (memory/redis) với phép tổ hợp tăng dần O(1), được cấu hình qua `database.checkpoint_cache`. |
+| [#4437](https://github.com/bytedance/deer-flow/pull/4437), [#4460](https://github.com/bytedance/deer-flow/pull/4460), [#4468](https://github.com/bytedance/deer-flow/pull/4468) | `### Fixed` | Tuần tự hóa các ghi nhận checkpoint với các phiên chạy đang hoạt động, tuyến tính hóa thao tác tiếp tục checkpoint chế độ delta và chấp nhận `stream_resumable=false` mặc định của SDK để tránh tranh chấp tiếp tục. |
+| [#4383](https://github.com/bytedance/deer-flow/pull/4383) | `### Fixed` | **checkpoint:** mở bọc các ghi nhận đầu tiên `Overwrite` vào các kênh rỗng. |
+| [#5255](https://github.com/bytedance/deer-flow/pull/5255) | `### Fixed` | Bộ kiểm tra hợp đồng lưu giữ checkpoint: các đường cơ sở tăng trưởng theo từng bước cho cả schema full và delta, xóa một tổ tiên nhánh thất bại ồn ào với `CheckpointLineageError`, và các pending writes được coi là trạng thái được giữ lại. |
+| [#4140](https://github.com/bytedance/deer-flow/pull/4140) | `### Security` | **storage:** ngừng lưu trữ dữ liệu ảnh base64 trong trạng thái checkpoint. Liền kề chứ không đặc thù theo chế độ. |
+| [#5734](https://github.com/bytedance/deer-flow/pull/5734) | `### Internal` | Nâng `langgraph-checkpoint` lên `>=4.2.0,<5.0` và `langgraph-checkpoint-postgres` lên `>=3.1.2,<3.2`, và bỏ bản vá lịch sử delta `InMemorySaver`: upstream 4.2.0 sửa lỗi rơi ghi nhận đầu tiên sau full→delta (`langgraph#8526`) và postgres định vị các seed giá trị thường (`#8535`). Bài kiểm tra hợp đồng di chuyển vẫn là cổng bảo vệ. |
+| [#4395](https://github.com/bytedance/deer-flow/pull/4395) | `### Internal` | **bench:** thêm benchmark chế độ kênh checkpoint cô lập so sánh `full` và `delta` qua các chỉ số độ trễ, lưu trữ và chạy lại. |
+| [#5051](https://github.com/bytedance/deer-flow/pull/5051) | `### Internal` | **bench:** đo lường tăng trưởng lưu trữ checkpoint, blob và write trên Postgres trong benchmark checkpoint cùng với memory và SQLite. |
+| [#2582](https://github.com/bytedance/deer-flow/pull/2582) | `## [2.0.0]` → `### Fixed` → `#### Runtime, gateway & persistence` | Checkpoint khôi phục rollback giờ thay thế các checkpoint mới hơn. |
+| [#3559](https://github.com/bytedance/deer-flow/pull/3559) | `## [2.0.0]` → `### Fixed` | **subagent:** cô lập các subagent khỏi checkpointer của phiên chạy cha. |
+
+Không có mục nào trong danh sách này ghi nhận thay đổi đối với mặc định chế độ, vốn vẫn là `full` xuyên suốt.
+
+Hàng `#4292` trích dẫn nguyên văn mục nhật ký thay đổi đã phát hành. Cách dùng từ "gần tuyến tính" của nó mô tả biểu diễn theo từng bước; dung lượng lưu trữ giữ lại vẫn cộng dồn thành O(N²/K + N) với K = `snapshot_frequency`, bởi vì mỗi snapshot định kỳ giữ toàn bộ danh sách đang phình to — xem [Checkpoint và Delta Channel](/docs/harness/checkpoints).

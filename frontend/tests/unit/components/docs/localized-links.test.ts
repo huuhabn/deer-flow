@@ -25,7 +25,7 @@ describe("resolveDocsLang", () => {
   it.each([
     ["en", "en"],
     ["zh", "zh"],
-    ["vi", "en"],
+    ["vi", "vi"],
     ["fr", "en"],
     [undefined, "en"],
   ] as const)("maps %s to %s", (lang, expected) => {
@@ -37,6 +37,7 @@ describe("localizeDocsHref", () => {
   it.each([
     ["/docs", "en", "/en/docs"],
     ["/docs/introduction", "en", "/en/docs/introduction"],
+    ["/docs/introduction", "vi", "/vi/docs/introduction"],
     [
       "/docs/introduction?tab=overview#next",
       "zh",

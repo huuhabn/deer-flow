@@ -1,0 +1,73 @@
+---
+title: Bắt đầu nhanh
+description: Cách chuyển đổi lưu trữ checkpoint của DeerFlow sang chế độ delta — hai khóa cấu hình và giá trị mặc định của chúng, tại sao cần khởi động lại, những gì một bản cài đặt mới nhận được, cách xác nhận chuyển đổi đã có hiệu lực và hướng di chuyển được hỗ trợ.
+---
+
+import { Callout } from "nextra/components";
+
+# Bắt đầu nhanh
+
+Hai khóa dưới `database:` chọn cách biểu diễn checkpoint và tần suất chế độ delta lưu một snapshot thông điệp đầy đủ. Cả hai đều yêu cầu khởi động lại.
+
+```yaml
+database:
+  checkpoint_channel_mode: full     # full | delta
+  checkpoint_delta:
+    snapshot_frequency: 10          # >= 1
+```
+
+| Khóa | Kiểu | Mặc định | Phạm vi | Yêu cầu khởi động lại |
+| --- | --- | --- | --- | --- |
+| `database.checkpoint_channel_mode` | `"full"` \| `"delta"` | `"full"` | `full`, `delta` | Có |
+| `database.checkpoint_delta.snapshot_frequency` | int | `10` | `>= 1`, không có giới hạn trên được ghi nhận | Có |
+
+Không có biến môi trường nào chọn chế độ hoặc tần suất; cả hai chỉ đến từ `config.yaml`. Một giá trị chế độ không xác định sẽ thất bại ở bước kiểm tra pydantic khi tải cấu hình, và `snapshot_frequency` nhỏ hơn 1 cũng vậy. `snapshot_frequency` chỉ áp dụng trong chế độ `delta`; `config.example.yaml` đi kèm cả hai khóa ở giá trị mặc định của chúng.
+
+## Tại sao cần khởi động lại
+
+Cả hai giá trị đều bị đóng băng ngay trong lần sử dụng đầu tiên: tiến trình lưu chúng trong hai biến toàn cục của module, và một giá trị khác sau đó sẽ ném ra `CheckpointModeReconfigurationError`:
+
+- `checkpoint_channel_mode is restart-required and cannot change in a running process`
+- `checkpoint_delta.snapshot_frequency is restart-required and cannot change in a running process`
+
+Tần suất bị đóng băng cùng với chế độ vì nó không được lưu trong checkpoint: nó được gắn cứng vào bảng kênh của mỗi graph đã biên dịch khi graph được dựng. Một tiến trình khởi động với tần suất khác sẽ áp dụng tần suất đó cho cùng các thread, và vì tần suất cố ý không được đóng dấu vào metadata của checkpoint nên không có gì ở thời điểm đọc để phát hiện sự sai lệch đó. Cùng một lập luận biến chế độ thành một bất biến xuyên tiến trình: mọi tiến trình dùng chung một cơ sở dữ liệu checkpoint phải sử dụng cùng một giá trị.
+
+Việc đóng băng xảy ra trước khi biên dịch graph, trên mọi đường dẫn dựng graph: vòng đời Gateway, quá trình lắp ráp lead agent, và `DeerFlowClient.__init__`. Không có tính năng hot reload cho cả hai giá trị.
+
+## Bản cài đặt mới có gì
+
+| Thiết lập | Giá trị trên bản cài đặt mới |
+| --- | --- |
+| `database.backend` | `sqlite`, với `sqlite_dir: .deer-flow/data`, khi mục `database:` hoặc khóa này vắng mặt |
+| `database.checkpoint_channel_mode` | `full` |
+| `database.checkpoint_delta.snapshot_frequency` | `10` |
+| `database.checkpoint_graph_cache.accessor_graph_max` | `64` |
+| `database.checkpoint_cache` | LRU bộ nhớ cục bộ theo tiến trình: `max_entries: 128`, `redis_url: null`, `ttl_seconds: 86400`, `key_prefix: ""`. Tệp ví dụ để toàn bộ khối này ở dạng chú thích |
+
+Một mục `database:` bị thiếu sẽ phân giải thành `sqlite` cộng với `full`, không phải backend in-memory: `memory` chỉ là mặc định của một `DatabaseConfig()` được khởi tạo trực tiếp. Nếu `config.yaml` của bạn có từ trước khi khóa này ra đời, `make config-upgrade` sẽ hợp nhất nó vào với giá trị mặc định an toàn là `full`.
+
+## Xác nhận chuyển đổi đã có hiệu lực
+
+1. **Trong tiến trình.** `frozen_checkpoint_channel_mode()` trả về chế độ đã đóng băng, hoặc `None` trước khi tiến trình đóng băng một chế độ; `frozen_checkpoint_snapshot_frequency()` là hàm tương ứng cho tần suất. Cả hai nằm trong `deerflow.runtime.checkpoint_mode`.
+2. **Trên thread.** Một checkpoint được ghi bởi tiến trình chế độ delta mang dấu hiệu metadata `deerflow_checkpoint_channel_mode: "delta"`. Chế độ full xóa khóa đó, nên sự vắng mặt đồng nghĩa với full — các checkpoint hiện có không cần di chuyển (migration).
+3. **Khi không khớp.** Nếu tiến trình vẫn ở chế độ `full`, việc mở một delta thread sẽ trả về HTTP 409 với `Thread <thread_id>: Thread requires delta mode; materialize and convert its checkpoints before using full mode.` Đó là cổng đóng an toàn (fail-closed gate) đang hoạt động, không phải lỗi cần che giấu; xem [Chế độ kênh](/docs/harness/checkpoints/modes).
+
+Không có endpoint health, readiness hay capabilities nào báo cáo chế độ, vì vậy ba cách kiểm tra trên là những cách khả dụng.
+
+## Hướng di chuyển
+
+Các tiến trình chế độ delta đọc các checkpoint full cũ một cách trong suốt, nên **full → delta là hướng được hỗ trợ**: các thread hiện có tiếp tục hoạt động mà không cần ghi lại dữ liệu. Chiều ngược lại không đối xứng. Từ docstring của module runtime:
+
+> a full-mode process opening a delta thread raises CheckpointModeMismatchError instead of silently materializing empty state. Delta-mode processes read legacy full checkpoints transparently, so full -> delta is the supported migration path.
+
+Do đó, việc chuyển một kho lưu trữ về lại `full` đòi hỏi phải tái tạo và chuyển đổi các checkpoint của các thread đó trước, đúng như thông báo lỗi hướng dẫn cho người vận hành. Cho đến khi hoàn tất việc đó, hãy giữ `delta` ở mọi tiến trình chạm vào kho lưu trữ.
+
+<Callout type="warning">
+  Chỉnh sửa `checkpoint_channel_mode` trong `config.yaml` mà không khởi động lại sẽ không có hiệu lực: run
+  worker chèn chế độ đã đóng băng vào, nên thay đổi bị bỏ qua cho đến khi khởi động lại. Chỉnh sửa
+  `checkpoint_delta.snapshot_frequency` mà không khởi động lại sẽ báo lỗi rõ ràng hơn — phiên chạy tiếp theo thất bại với
+  `CheckpointModeReconfigurationError` trong bản ghi chạy và khung `error` của SSE. Không có chỉnh sửa nào làm cho
+  request trả về `503`; xem
+  [Khắc phục sự cố](/docs/harness/checkpoints/troubleshooting#a-run-fails-after-a-config-edit). Triển khai
+  một trong hai thay đổi bằng cách khởi động lại mọi tiến trình dùng chung cơ sở dữ liệu checkpoint.
+</Callout>

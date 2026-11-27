@@ -1,0 +1,218 @@
+---
+title: Vận hành Checkpoint
+description: Tính độc lập với backend, ràng buộc lưu giữ và cắt tỉa trong chế độ delta, bản vá tương thích lúc import còn lại duy nhất, các mức phiên bản phụ thuộc tối thiểu, cách chạy cả hai benchmark checkpoint và những điểm khác biệt trên đường dẫn TUI và embedded.
+---
+
+import { Callout } from "nextra/components";
+
+# Vận hành Checkpoint
+
+Chế độ delta thay đổi nơi trạng thái thread được lưu trữ, không thay đổi backend lưu trữ nó. Chương này trình bày các hệ quả vận hành: lựa chọn backend, ràng buộc lưu giữ và cắt tỉa, bản vá tương thích còn lại duy nhất, các mức phiên bản phụ thuộc tối thiểu giúp loại bỏ lỗi upstream, cách đo lường cả hai chế độ và những khác biệt mà người vận hành thấy trên đường dẫn TUI và embedded.
+
+## Các backend
+
+Chế độ là thuộc tính của bảng kênh trong graph đã biên dịch, không phải của saver, nên cả ba backend đều phục vụ cả hai chế độ:
+
+| `database.backend` | Saver | Cả hai chế độ | Ghi chú |
+| --- | --- | --- | --- |
+| `memory` | `InMemorySaver` | Có | Cục bộ theo tiến trình, mất khi khởi động lại; ngữ nghĩa chế độ giống hệt nhau |
+| `sqlite` | SQLite saver | Có | Các giá trị kênh nằm bên trong payload checkpoint đã tuần tự hóa; không có bảng blob riêng |
+| `postgres` | Postgres saver | Có | `checkpoints` cộng với một bảng `checkpoint_blobs` riêng; các writes nằm trong `checkpoint_writes` |
+
+Hai quy tắc cấp tiến trình có hiệu lực bất kể backend nào, và không quy tắc nào được tự backend thực thi:
+
+- **Chế độ phải khớp.** Mọi tiến trình dùng chung một cơ sở dữ liệu checkpoint phải dùng cùng `database.checkpoint_channel_mode`. Chế độ được gắn cứng vào bảng kênh của mỗi graph đã biên dịch, không lưu theo từng checkpoint.
+- **Tần suất phải khớp.** `database.checkpoint_delta.snapshot_frequency` được gắn cứng vào bảng kênh theo cách tương tự. Nó cố ý không được đóng dấu vào metadata checkpoint, nên sự sai lệch không thể phát hiện theo từng checkpoint và vẫn là trách nhiệm của người vận hành. Cổng đóng an toàn chỉ thực thi *chế độ*; không có so sánh tần suất lúc chạy.
+
+Chế độ delta thay đổi hình dạng lưu trữ trên mọi backend: các checkpoint theo bước không mang blob `messages` đầy đủ, nên chi phí biên của một bước không còn tỷ lệ theo lịch sử. Dung lượng lưu trữ giữ lại vẫn bao gồm một `_DeltaSnapshot` toàn bộ danh sách sau mỗi `snapshot_frequency` lần ghi, nên sau N lượt nó tăng theo O(N²/K + N) với K = `snapshot_frequency` — giảm đi khoảng K lần, không phải tuyến tính. Hãy lập kế hoạch dung lượng từ tổng lượng giữ lại; xem [Checkpoint và Delta Channel](/docs/harness/checkpoints) và [Chế độ kênh](/docs/harness/checkpoints/modes).
+
+## Lưu giữ và cắt tỉa (Retention and pruning)
+
+### Các hàng writes là trạng thái chạy lại, không phải rác
+
+Trong chế độ `full`, mọi checkpoint đều chụp lại các thông điệp đã tích lũy, nên việc loại bỏ một checkpoint trung gian ít nhất là khả thi về mặt khái niệm. Trong chế độ `delta`, các payload theo từng bước nằm trong bảng **writes**, và chúng là trạng thái chạy lại cốt lõi: xóa chúng sẽ cắt đứt chuỗi tổ tiên mà quá trình tái tạo sau này phụ thuộc vào.
+
+| Chế độ | Nơi chứa payload theo từng bước |
+| --- | --- |
+| `full` | Được chụp lại vào payload của checkpoint |
+| `delta` | Bảng writes; giá trị đầy đủ chỉ được chụp snapshot sau mỗi `snapshot_frequency` bước |
+
+Bộ kiểm tra hợp đồng lưu giữ ghim chặt hình dạng này trực tiếp. Đường cơ sở tăng trưởng của nó khẳng định rằng một delta thread kết thúc với `write_rows > 0` ("delta mode must land per-step payloads in writes"), trong khi chế độ full chụp lại mọi thứ vào payload của checkpoint. So sánh theo byte giữa hai chế độ phụ thuộc vào tần suất và backend, nên chỉ hình dạng được khẳng định.
+
+### Lỗi cắt tỉa ngây thơ
+
+<Callout type="warning">
+  Một thao tác `keep_latest` ngây thơ bỏ đi các checkpoint trung gian và writes của chúng có thể
+  cắt đứt chuỗi: checkpoint "mới nhất" còn sót lại hiếm khi tự nó là một điểm snapshot,
+  nên các delta channel của nó sẽ âm thầm tái tạo thành rỗng. Không có lỗi nào được
+  ném ra — `get_delta_channel_history` chỉ đơn giản trả về không có `seed`.
+</Callout>
+
+Upstream ghi nhận ba phương án an toàn cho một graph sử dụng `DeltaChannel`:
+
+- Duyệt ngược từ mỗi checkpoint được giữ lại và bảo tồn mọi tổ tiên (cộng với writes của nó) cho đến tổ tiên gần nhất có `channel_values` đã chứa `_DeltaSnapshot` cho mọi khóa dùng delta.
+- Ép chụp một snapshot mới trên checkpoint được giữ lại trước khi xóa tổ tiên, viết lại `channel_values[k] = _DeltaSnapshot(value)` cho mỗi kênh delta `k`.
+- Bỏ qua việc cắt tỉa các thread có graph dùng `DeltaChannel` cho đến khi một trong các phương án trên được triển khai.
+
+Cảnh báo tương tự mở rộng cho `adelete_for_runs` và `copy_thread`: việc xóa các writes tổ tiên của một phiên chạy (hoặc blob `_DeltaSnapshot` duy nhất) làm hỏng quá trình tái tạo cho bất kỳ delta channel nào phụ thuộc vào các hàng đó.
+
+### Tập được bảo vệ
+
+| # | Không bao giờ xóa nếu thiếu cơ chế bù đắp đã nêu |
+| --- | --- |
+| 1 | **Các đích resume tường minh** — bất kỳ `checkpoint_id` nào mà client vẫn có thể resume tới. Một chính sách có thể hết hạn các đích này, nhưng chỉ với ngữ nghĩa TTL tường minh được thống nhất trước |
+| 2 | **Tổ tiên nhánh** — mọi checkpoint trên chuỗi cha từ một head có thể phân nhánh ngược về, và bao gồm cả, checkpoint ngay trước thông điệp có thể phân nhánh cũ nhất. Xóa bất kỳ nút nào trên đường duyệt đó làm hỏng branch và regenerate, và nó thất bại ồn ào thay vì âm thầm |
+| 3 | **Pending writes** — các hàng trong bảng writes là trạng thái chưa cam kết hoặc đang thực thi, không phải rác |
+| 4 | **Các mắt xích chuỗi chỉ có duration** — một checkpoint chỉ có duration mà một phiên chạy sau đã fork từ nó là một mắt xích chuỗi; xóa nó đòi hỏi phải ghép nhánh fork lên ông/bà trong cùng một thay đổi. Một lá trần thì an toàn; một mắt xích thì không |
+| 5 | **Trạng thái có thể tiếp tục mới nhất của mỗi thread** — checkpoint mới nhất phải luôn có thể định địa chỉ để thread luôn có thể tiếp tục |
+
+### Những gì thực sự có thể xóa hiện nay
+
+Chính xác hai hình dạng được chứng minh là an toàn, và dịch vụ lưu giữ chỉ triển khai hai hình dạng đó:
+
+| Hình dạng | Mặc định | Tại sao an toàn |
+| --- | --- | --- |
+| Các lá chỉ có duration ở cuối | Bật | `persist_run_durations` nối thêm các checkpoint chỉ có metadata sau khi một phiên chạy kết thúc; khi chưa có phiên chạy sau nào fork từ nó, nó không phải tổ tiên của ai cả |
+| Các nhánh anh em dạng lá | Tắt (chọn tham gia) | Một checkpoint được fork từ một lượt cũ hơn mà không có nhánh con nào. Chọn tham gia vì các checkpoint của một nhánh bị thay thế vẫn có thể là đích resume tường minh mà client nắm giữ, do đó có lối thoát `protect_checkpoint_ids` |
+
+Hai ràng buộc cơ học đi kèm với việc xóa:
+
+- **Bảo toàn lưu trữ dùng chung.** Lưu giữ tổng quát tính toán khả năng chạm tới của blob trong một lượt quét toàn bộ thread. Thay vào đó, dọn dẹp lúc tiếp nhận yêu cầu lá duration gốc và cha của nó phải có bản đồ phiên bản kênh giống hệt nhau, chỉ xóa các hàng checkpoint/writes của lá, và giữ nguyên tất cả các blob dùng chung.
+- **Tất cả hoặc không có gì.** Một lần xóa từng phần để lại liên kết cha lơ lửng sẽ biến việc dọn dẹp thành sự cố cấp thread: branch và regenerate thất bại ồn ào cho mọi lượt sau đó.
+
+Ngoài ra còn có một tương tác với đường dẫn nhanh lịch sử: lá chỉ có duration ở cuối mang các bản đồ `run_durations` và `run_message_ids` mà `get_thread_history` đọc từ checkpoint mới nhất. Gateway giữ lá đó khả dụng cho các lần đọc lịch sử cho đến khi phiên chạy tiếp theo giành được quyền tiếp nhận bền vững cùng thread, sau đó xóa nó dưới khóa checkpoint trước lần đọc checkpoint đầu tiên của phiên chạy. Việc dọn dẹp đọc tối đa head gốc và cha của nó và chỉ thăm dò các pending writes của ứng viên; nó không quét lịch sử, không thống kê hay thu gom rác blob. Các lựa chọn `checkpoint_id` và `checkpoint_map` tường minh được bảo vệ. Các bộ nhớ đệm lịch sử delta bị làm mất hiệu lực trước khi xóa, và lỗi bộ nhớ đệm sẽ bảo toàn checkpoint nguồn.
+
+### Các mặc định chính sách
+
+| Trường | Mặc định | Ý nghĩa |
+| --- | --- | --- |
+| `prune_trailing_duration_leaves` | `True` | Xóa một lá chỉ có duration mà chưa có phiên chạy sau nào fork từ nó |
+| `prune_leaf_sibling_branches` | `False` | Xóa các nhánh anh em dạng lá (chọn tham gia) |
+| `protect_checkpoint_ids` | `frozenset()` | Các id tường minh không bao giờ bị xóa |
+| `strict_pending_write_guard` | `True` | Coi bất kỳ checkpoint nào vẫn sở hữu các hàng writes là được bảo vệ |
+| `max_delete_per_run` | `None` | Giới hạn tùy chọn số lần xóa mỗi phiên chạy |
+
+### Kích hoạt lưu giữ trong sản xuất
+
+Sau khi một phiên chạy giành được quyền tiếp nhận bền vững cùng thread, Gateway gọi chính sách lưu giữ bảo thủ trước lần đọc checkpoint đầu tiên của nó. Hàng rào tiếp nhận và khóa checkpoint theo từng thread loại trừ các phiên chạy và trình ghi đồng thời; các checkpoint ID được chọn tường minh được bảo vệ. Hook xóa tối đa một lá chỉ có metadata ở cuối đã được chứng minh theo hợp đồng và coi lỗi là không nghiêm trọng. Nó không cắt tỉa các tổ tiên có thể tiếp tục hoặc các nhánh anh em.
+
+Việc xóa lá duration ở cuối trong sản xuất có các bài kiểm tra hồi quy đối với cả schema trạng thái **full** và **delta**. Hợp đồng rộng hơn về tổ tiên nhánh, đích resume tường minh, pending writes và nhánh anh em dạng lá vẫn chủ yếu có hình dạng full; sản xuất không thử các thao tác xóa đó nếu chưa có hợp đồng rebase/TTL trong tương lai.
+
+## Bản vá còn lại duy nhất
+
+Một bản vá tương thích vẫn còn, và nó được áp dụng ngay tại thời điểm import chính module đó. Module nằm ở gốc gói để có thể import từ `deerflow.agents.thread_state` mà không kéo theo gói `deerflow.runtime` nặng hơn, và nó được neo tại đó để mọi tiến trình dựng graph DeerFlow — Gateway, workers, runtime LangGraph nội tiến trình, các bài kiểm tra — đều chạy với nó.
+
+| Khía cạnh | Chi tiết |
+| --- | --- |
+| Đối tượng | `BinaryOperatorAggregate` mở bọc một ghi nhận đầu tiên `Overwrite` vào một kênh rỗng (MISSING) |
+| Vấn đề theo dõi | DeerFlow **#4380** |
+| Triệu chứng nó ngăn chặn | Các kênh có kiểu Union (`SandboxState \| None`, `GoalState \| None` và tương tự) không có mặc định khởi tạo được, nên chúng bắt đầu ở trạng thái MISSING. Một ghi nhận kiểu thay thế vào một thread mới (phân nhánh thread) hoặc một kênh chưa từng được ghi (cập nhật trạng thái) sau đó lưu chính lớp bọc `Overwrite` vào checkpoint, và bên tiêu thụ tiếp theo bị sập với `TypeError: 'Overwrite' object is not subscriptable` |
+| Phạm vi | Chỉ chặn trường hợp kênh rỗng cộng với `Overwrite` đứng đầu. Các giá trị thường sau đó bị bỏ qua, và một `Overwrite` thứ hai trong cùng super-step ném ra `InvalidUpdateError` với `Can receive only one Overwrite value per super-step.`. Mọi thứ khác ủy quyền cho triển khai upstream |
+| Hệ quả nhất quán | `DeltaChannel.update` vốn đã tự mở bọc trong cùng tình huống, nên bản vá cũng loại bỏ một sự bất nhất hành vi giữa hai kiểu kênh reducer |
+
+Chốt bảo vệ là một **phép thăm dò hành vi, không phải ghim phiên bản**. Phép thăm dò dựng một `BinaryOperatorAggregate` trên kiểu Union (để kênh bắt đầu ở trạng thái MISSING) và kiểm tra xem việc đọc nó có trả về lớp bọc `Overwrite` không; nếu upstream đã mở bọc sẵn, phép thăm dò báo cáo lỗi không tồn tại và bản vá rút lui. Việc áp dụng là lũy đẳng (idempotent), và khi gặp lỗi bất ngờ nó ghi log `Failed to apply the BinaryOperatorAggregate Overwrite first-write patch; leaving the upstream implementation untouched.` và giữ nguyên upstream.
+
+<Callout type="warning">
+  Không thêm lại bản vá saver có kiểm tra phiên bản. Chốt bảo vệ trước đây ở đây đọc
+  phiên bản của `langgraph`, nhưng `InMemorySaver` được phát hành trong gói độc lập
+  `langgraph-checkpoint`, nên chốt bảo vệ đó không thể nhìn thấy gói phụ thuộc thực sự.
+  Bản vá lịch sử delta cho `InMemorySaver` trước đây đã bị gỡ bỏ thay vì
+  bảo vệ: upstream đã sửa lỗi ghi nhận đầu tiên sau di chuyển bị rơi trong
+  `langgraph-checkpoint` 4.2.0 (upstream #8526) trong khi vẫn giữ bản ghi đè riêng của nó,
+  thứ mà phép thăm dò hành vi không thể phát hiện.
+</Callout>
+
+## Mức phiên bản phụ thuộc tối thiểu và cổng hồi quy
+
+Mức phiên bản phụ thuộc tối thiểu là thứ giữ cho lỗi saver đã gỡ bỏ không quay lại, nên các mức tối thiểu này là cốt lõi chứ không phải hình thức:
+
+| Gói phân phối | Mức tối thiểu | Lý do |
+| --- | --- | --- |
+| `langgraph-checkpoint` | `>=4.3.0,<5.0` | 4.2.0 sửa lỗi rơi ghi nhận đầu tiên sau di chuyển (upstream #8526); 4.3.0 bảo toàn thứ tự đường dẫn tác vụ trực tiếp khi chạy lại các writes song song cùng superstep (upstream #8544) |
+| `langgraph-checkpoint-postgres` | `>=3.1.3,<3.2` | 3.1.2 tìm thấy các delta seed giá trị thường (upstream #8535); 3.1.3 sửa con trỏ duyệt tổ tiên phân trang (upstream #8556) |
+| `langgraph-checkpoint-sqlite` | `>=3.1.2,<3.2` | Khớp với bản sửa thứ tự chạy lại checkpoint |
+
+Các cổng hồi quy trong `backend/tests/test_delta_channel_checkpointers.py` bao phủ di chuyển full-sang-delta, thứ tự chạy lại ghi nhận song song và duyệt tổ tiên phân trang. Môi trường đã khóa phân giải ra `langgraph 1.2.14`, `langgraph-checkpoint 4.3.0` và `langgraph-checkpoint-postgres 3.1.3`.
+
+Không có kiểm tra hay cảnh báo phiên bản lúc chạy. Các mức phiên bản phụ thuộc tối thiểu loại trừ các phiên bản bị ảnh hưởng, và cả ba hợp đồng hồi quy đều thất bại thay vì bỏ qua khi một lỗi quay trở lại.
+
+## Chạy các benchmark
+
+Hai script bao phủ hai tầng, và mỗi script có một trình tóm tắt. Mọi tỷ lệ chúng phát ra đều là `delta/full`, và các ngưỡng thời gian không phải là cổng CI.
+
+| Script | Tầng | Những gì nó đo |
+| --- | --- | --- |
+| `scripts/benchmark/checkpoint/bench_channels.py` | Tầng kênh | Các StateGraph chỉ có thông điệp theo cặp `full` và `delta` trong một tiến trình con mới cho mỗi trường hợp, sử dụng `InMemorySaver` hoặc `SqliteSaver` đồng bộ, để chi phí reducer, tuần tự hóa và saver tách biệt khỏi lập lịch Gateway. Các trường hợp Postgres được chọn tham gia qua `TEST_POSTGRES_URI` |
+| `scripts/benchmark/checkpoint/bench_production.py` | Tầng sản xuất | Các lượt `ainvoke` cấp graph qua graph lead-agent thực (mô hình tất định theo kịch bản, `AsyncSqliteSaver` thực), sau đó `GET /threads/{id}/state` và `POST /threads/{id}/history` qua ngăn xếp route Gateway thực, chia thành mẫu lạnh và mẫu ấm |
+
+```bash
+cd backend
+PYTHONPATH=. uv run python scripts/benchmark/checkpoint/bench_channels.py \
+  --backends sqlite --updates 100,500,999,1000,1001 --payload-bytes 128 \
+  --repetitions 7 --output /tmp/checkpoint-bench.jsonl
+PYTHONPATH=. uv run python scripts/benchmark/checkpoint/summarize_channels.py \
+  /tmp/checkpoint-bench.jsonl
+```
+
+```bash
+cd backend
+PYTHONPATH=. uv run python scripts/benchmark/checkpoint/bench_production.py \
+  --turns 10,100,500,1000,2000 --payload-bytes 128 \
+  --snapshot-frequencies 10,50,100,500,1000 \
+  --repetitions 7 --output /tmp/production-bench.jsonl
+PYTHONPATH=. uv run python scripts/benchmark/checkpoint/summarize_production.py \
+  /tmp/production-bench.jsonl
+```
+
+Bộ điều khiển kênh luân phiên thứ tự chế độ giữa các trường hợp và từ chối dữ liệu hiệu năng khi các chế độ ghép cặp tái tạo ra trạng thái khác nhau; bộ điều khiển sản xuất ghép cặp mọi tần suất delta với cùng một hàng full và đánh trượt cả hai hàng của cặp khi digest tái tạo hoặc đường truyền phân kỳ.
+
+### Các con số đo được có trong kho mã nguồn
+
+Chỉ có ba giá trị đo được được ghi nhận, tất cả đều từ ghi chú giới hạn vận hành trên các lần chạy benchmark đầu tiên:
+
+| Quan sát | Giá trị |
+| --- | --- |
+| Chế độ delta ở `snapshot_frequency=1000`, 500 lượt | Khoảng 1100–1200 giây thời gian thực, nên mặc định `--timeout-seconds 900` không đủ. Truyền thời gian chờ tường minh cho bất kỳ ma trận lớn nào |
+| Chế độ delta ở `snapshot_frequency=1000`, 2000 lượt | Khoảng 45 phút; chỉ coi góc 2000 lượt là khả thi ở các tần suất snapshot nhỏ |
+| Chế độ full, 2000 lượt, SQLite | Tệp cơ sở dữ liệu khoảng 33 GB. Trỏ `TMPDIR` vào đĩa thực, không phải tmpfs, nếu không lần chạy sẽ chết giữa chừng |
+
+Một ràng buộc route liên quan thường bị nhầm là giới hạn benchmark: route history giới hạn `limit` tối đa ở 100, nên các giá trị `--history-limits` trên 100 được đo và báo cáo ở giới hạn đã kẹp.
+
+<Callout type="warning">
+  Hai nhóm con số không được trình bày như các phép đo thực tế. **Các fixture kiểm tra tổng hợp** —
+  các hằng số tỷ lệ mà bài kiểm tra đơn vị của trình tóm tắt đưa vào, chẳng hạn như
+  `ratio_write_total_ms: 0.5`, `ratio_logical_checkpoint_bytes: 0.2`,
+  `delta_snapshot_write_spike: 5.0` và `delta_cache_effect_ms: 45.0` —
+  mô tả đầu vào fixture, không phải các lần chạy quan sát được. Và một tỷ lệ giảm lưu trữ
+  được trích dẫn cho một lần chạy 200 lượt trong RFC worktree chưa theo dõi là suy xuất từ upstream,
+  không được đo ở đây, và kế hoạch tiếp theo cục bộ nghiêm cấm trích dẫn nó
+  cho cấu hình hiện tại — không sử dụng nó trong các tuyên bố về hiệu năng. Không có
+  tệp kết quả benchmark nào được commit cả.
+</Callout>
+
+## Khác biệt trên TUI và embedded
+
+Script console `deerflow` là `deerflow.tui.cli:main`; `--print` và `--json` là các biến thể headless của nó, và phần còn lại là Textual TUI. Cả hai đều dùng embedded client, vốn khác với Gateway ở những điểm quan trọng đối với chế độ delta.
+
+| Khía cạnh | Gateway (bất đồng bộ) | TUI / embedded (đồng bộ) |
+| --- | --- | --- |
+| Checkpointer | Provider bất đồng bộ dựng và bọc saver theo tiến trình | `get_checkpointer()` trả về singleton **đồng bộ** toàn tiến trình |
+| Backend bộ nhớ đệm lịch sử | `memory` và `redis` | Chỉ `memory` |
+| Dựng agent thất bại | Chế độ `full` suy giảm về đọc checkpointer thô; `delta` ném lại lỗi | Hoàn toàn không có đường dẫn suy giảm |
+| Không khớp chéo chế độ | HTTP 409 trên các route state và history; phiên chạy thất bại với khung `error` SSE hoặc bản ghi chạy lỗi | Được ném ra nội tiến trình trước khi agent được dựng hoặc graph stream |
+| Đóng băng | Đóng băng khi khởi động Gateway từ ảnh chụp nhanh cấu hình khởi động | `DeerFlowClient.__init__` đóng băng chế độ và tần suất từ `AppConfig` riêng của nó, với cùng ngữ nghĩa yêu cầu khởi động lại |
+
+Ba hệ quả đáng nêu rõ:
+
+- **Redis bị từ chối trên đường dẫn đồng bộ.** Chọn `database.checkpoint_cache.type: redis` ném ra `ValueError("database.checkpoint_cache.type 'redis' is not supported on the sync checkpointer path (TUI/embedded); use 'memory'.")` khi khởi tạo checkpointer, nên một cấu hình hợp lệ cho Gateway có thể làm hỏng TUI. Sự từ chối là trung thực thay vì âm thầm dự phòng: đường dẫn đồng bộ vốn dĩ là cục bộ theo tiến trình.
+- **Không có đường dẫn đọc suy giảm.** Quá trình tái tạo delta cần bảng kênh của graph, và TUI không có cơ chế tương đương với phương án dự phòng checkpoint thô của Gateway.
+- **Sự không khớp là một lỗi được báo cáo trên mọi bề mặt.** Embedded client ném ra `CheckpointModeMismatchError` nội tiến trình — không có mã trạng thái HTTP, không có bản ghi chạy, không có khung SSE. Các trình chạy headless của CLI bắt lấy nó: `--print` in một dòng `Error: ...` ngắn gọn ra stderr và thoát khác không, và `--json` nối thêm một bản ghi kết thúc `{"type": "error"}` vào luồng NDJSON (chẩn đoán giữ ở stderr) và thoát khác không. Hàm trợ giúp `stream_actions()` của Textual TUI bắt cùng ngoại lệ đó và phát ra `AssistantError` cộng với `RunEnded`, nên người dùng tương tác thấy lỗi trong UI.
+
+Các bên nhúng bên thứ ba chạm phải một chốt bảo vệ liên quan: `create_deerflow_agent` với `checkpoint_channel_mode="delta"` **và** một checkpointer bị từ chối với `ValueError`, vì các graph dựng ở đó bỏ qua việc chèn dấu hiệu chế độ checkpoint và cổng tương thích đóng an toàn, nên một kho lưu trữ pha trộn chế độ sẽ âm thầm làm hỏng trạng thái thread. Delta không có checkpointer thì tạm thời và được phép; các delta graph lưu trữ bền vững phải đi qua các đường dẫn ứng dụng được bảo vệ (`make_lead_agent` hoặc `DeerFlowClient`).
+
+## Xem thêm
+
+- [Chế độ kênh](/docs/harness/checkpoints/modes) — dấu hiệu chế độ, cổng đóng an toàn và ranh giới HTTP.
+- [Tần suất Snapshot](/docs/harness/checkpoints/cadence) — cách `snapshot_frequency` đánh đổi kích thước checkpoint lấy chi phí tái tạo.
+- [Bộ nhớ đệm lịch sử](/docs/harness/checkpoints/history-cache) — bộ nhớ đệm chỉ phục vụ hiệu năng có các chính sách an toàn khi khác nhau giữa các worker.
+- [Khắc phục sự cố](/docs/harness/checkpoints/troubleshooting) — chỉ mục triệu chứng cho mọi dấu hiệu lỗi ở trên.

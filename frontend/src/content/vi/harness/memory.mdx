@@ -1,0 +1,404 @@
+---
+title: Bộ nhớ (Memory)
+description: Memory là một tính năng runtime của DeerFlow Harness. Đây không phải là nhật ký hội thoại đơn giản — mà là một kho lưu trữ có cấu trúc gồm các dữ kiện và bản tóm tắt ngữ cảnh tồn tại xuyên suốt các phiên riêng biệt và định hướng hành vi của agent trong các cuộc hội thoại tương lai.
+---
+
+import { Callout } from "nextra/components";
+
+# Bộ nhớ (Memory)
+
+<Callout type="info" emoji="💾">
+  Memory cho phép DeerFlow mang theo thông tin hữu ích qua nhiều phiên làm việc.
+  Agent ghi nhớ sở thích người dùng, ngữ cảnh dự án và các dữ kiện lặp lại để
+  đưa ra phản hồi tốt hơn mà không phải bắt đầu lại từ đầu mỗi lần.
+</Callout>
+
+Memory là một tính năng runtime của DeerFlow Harness. Đây không phải là nhật ký hội thoại đơn giản — mà là một kho lưu trữ có cấu trúc gồm các dữ kiện và bản tóm tắt ngữ cảnh tồn tại xuyên suốt các phiên riêng biệt và định hướng hành vi của agent trong các cuộc hội thoại tương lai.
+
+## Bộ nhớ lưu trữ những gì
+
+Kho bộ nhớ lưu giữ nhiều hạng mục thông tin:
+
+- **Ngữ cảnh công việc (Work context)**: tóm tắt các dự án đang triển khai, mục tiêu và chủ đề lặp lại mà người dùng làm việc.
+- **Ngữ cảnh cá nhân (Personal context)**: sở thích, phong cách giao tiếp và các chi tiết riêng của người dùng mà agent đã học được.
+- **Ưu tiên hiện tại (Top of mind)**: các lĩnh vực trọng tâm gần đây nhất và các tác vụ đang hoạt động.
+- **Lịch sử (History)**: ngữ cảnh các tháng gần đây, bối cảnh trước đó và các dữ kiện dài hạn.
+- **Dữ kiện (Facts)**: các dữ kiện rời rạc, cụ thể mà agent đã trích xuất từ các cuộc hội thoại (ví dụ: công cụ ưa thích, tên nhóm, ràng buộc dự án).
+
+Mỗi hạng mục được cập nhật theo thời gian khi agent học hỏi từ các cuộc hội thoại đang diễn ra.
+
+## Cách hoạt động
+
+Memory có hai chế độ vận hành:
+
+1. **Chèn ngữ cảnh ở cả hai chế độ**: khi bắt đầu mỗi cuộc hội thoại, bộ nhớ hiện tại của agent được chèn vào system prompt theo ngân sách token được kiểm soát (`max_injection_tokens`).
+2. **Chế độ Middleware (mặc định)**: `MemoryMiddleware` chạy sau mỗi lượt của Lead Agent. Nó lọc cuộc hội thoại, đưa bản cập nhật vào hàng đợi nền và tự động trích xuất các dữ kiện mới. Các bản cập nhật được gom nhóm (debounce) theo `debounce_seconds` để xử lý theo lô các thay đổi liên tiếp.
+3. **Chế độ Tool (thử nghiệm)**: DeerFlow đăng ký `memory_search`, `memory_get`, `memory_add`, `memory_update` và `memory_delete` làm công cụ của agent và bỏ qua `MemoryMiddleware`. Mô hình tự quyết định khi nào tìm kiếm, đọc hoặc ghi bộ nhớ, nên hiệu quả phụ thuộc vào hành vi dùng công cụ của mô hình. Các công cụ CRUD tường minh này không phải là luồng rà soát dữ kiện lỗi thời thụ động; người vận hành bật chế độ tool đang chủ động chọn cơ chế cập nhật/xóa do mô hình điều hướng thay cho các rào chắn chống lỗi thời của middleware.
+4. **Dữ kiện theo từng agent**: backend DeerMem mặc định lưu các dữ kiện đã học của mỗi custom agent vào thư mục facts riêng của nó. Các agent dùng chung một memory manifest trong cùng một người dùng.
+
+Trong chế độ tool, năm tên công cụ `memory_*` được dành riêng. Nếu một máy chủ MCP hoặc công cụ tùy chỉnh đã sử dụng `memory_search`, `memory_get`, `memory_add`, `memory_update` hoặc `memory_delete`, công cụ hiện có sẽ giữ tên đó và công cụ bộ nhớ bị trùng sẽ bị bỏ qua kèm cảnh báo.
+
+`memory_get(fact_id)` đọc một dữ kiện đã lưu theo đúng ID trong phạm vi người dùng và agent hiện tại của runtime. Dùng `memory_search` khi chưa biết ID. Các ID bị thiếu hoặc nằm ngoài phạm vi đều trả về cùng một lỗi không tìm thấy; các thao tác đọc không được hỗ trợ sẽ trả về lỗi. Các thao tác đọc theo agent có tên cũng trả về lỗi khi backend không hỗ trợ quản lý theo phạm vi agent.
+
+## Memory Manager: trình quản lý bộ nhớ có thể cắm ghép
+
+Cốt lõi của tính năng bộ nhớ là **`MemoryManager` trung lập với backend** (được định nghĩa trong `backend/packages/harness/deerflow/agents/memory/manager.py`). Nó trừu tượng hóa *những gì bộ nhớ có thể làm* thành một giao ước ổn định, còn *nơi bộ nhớ nằm và cách trích xuất, truy xuất* được giao cho các backend có thể hoán đổi.
+
+### Triết lý thiết kế
+
+Mục tiêu thiết kế gói gọn trong một câu: **thay đổi memory backend không đòi hỏi sửa đổi bất kỳ nơi nào khác trong DeerFlow**.
+
+- **Giao ước quy định "làm gì", không quy định "làm thế nào".** `get_context()` chỉ cần trả về văn bản sẵn sàng chèn vào prompt — việc dữ liệu đó đến từ tải tệp cục bộ hay gọi truy xuất từ xa là việc riêng của backend. Giao ước thậm chí không giả định bộ nhớ phải là một tập hợp các "facts".
+- **Phân tầng theo chi phí triển khai.** Chỉ có ba thành phần bắt buộc: classmethod `from_config` (lắp ráp), `add` (ghi) và `get_context` (đọc và chèn). Tìm kiếm, xóa sạch, nhập dữ liệu và CRUD dữ kiện đi kèm sẵn bản triển khai mặc định "không hỗ trợ", còn các hàm hỗ trợ ghi đệm (`add_nowait`, `shutdown_flush`, `cancel_by_agent`) mặc định chuyển tiếp đơn giản, nhờ đó một backend chỉ cần lộ ra đúng mức năng lực mà nó triển khai.
+- **Lỗi phải báo rõ, không bao giờ âm thầm bỏ qua.** Bộ nhớ là dữ liệu bền vững. Một backend cấu hình sai hoặc tệp bị hỏng sẽ ném lỗi trực tiếp (ví dụ `ValueError` lúc khởi tạo, HTTP 409 khi xung đột ghi) thay vì âm thầm chuyển sang kho lưu trữ khác — điều vốn sẽ âm thầm ghi dữ liệu vào nhầm chỗ.
+- **Tách rời host và backend.** Các năng lực của host (span Langfuse, LLM mặc định, chỉ số trích xuất) được truyền vào dưới dạng hook để backend tiêu thụ khi cần, nhờ vậy bản thân gói backend không bao giờ phụ thuộc vào khái niệm đặc thù của DeerFlow và có thể đóng gói độc lập.
+
+Tổng quan giao ước `MemoryManager`:
+
+| Tầng | Phương thức | Mục đích |
+| --- | --- | --- |
+| Bắt buộc | `from_config` / `add` / `get_context` | Khởi tạo instance từ `backend_config` và host hooks / đưa hội thoại vào hàng đợi ghi (có debounce) / trả về văn bản bộ nhớ sẵn sàng chèn |
+| Thao tác quản lý | `search`, `get_memory`, `clear_memory`, `import_memory`, `create_fact` / `update_fact` / `delete_fact`, `add_nowait`, `cancel_by_agent`, `shutdown_flush` | Tìm kiếm & kiểm tra, xóa & nhập, CRUD dữ kiện cho chế độ tool, xả khẩn cấp trước tóm tắt, hủy trích xuất đang chờ, rút cạn có giới hạn khi tắt máy êm ái |
+| Hook tùy chọn | `warm`, `reload_memory`, `on_pre_compress` / `on_turn_start`, cùng các biến thể async | Làm nóng lúc khởi động, tải lại cache, các điểm mở rộng tương lai |
+
+### Cách sử dụng
+
+Chọn backend qua `memory.manager_class` trong `config.yaml`; mọi thiết lập riêng của backend đều nằm dưới `memory.backend_config`:
+
+```yaml
+memory:
+  enabled: true
+  mode: middleware          # middleware (default) | tool (model calls memory_* tools directly)
+  manager_class: deermem    # backend selector: deermem | mem0 | honcho | openviking | noop
+  backend_config: {}        # this backend's own knobs, interpreted by the backend
+```
+
+So sánh các backend tích hợp sẵn:
+
+| `manager_class` | Loại | Định vị |
+| --- | --- | --- |
+| `deermem` | Cục bộ (mặc định) | Bản triển khai bộ nhớ đầy đủ đi kèm sẵn: lưu trữ fact dạng Markdown, bản tóm tắt, truy xuất toàn văn và quản lý vòng đời fact |
+| `openviking` | Từ xa | Kết nối tới máy chủ OpenViking độc lập, hồi tưởng qua adapter chính thức `langchain-openviking` |
+| `mem0` / `honcho` | Từ xa | Các adapter cho sản phẩm bộ nhớ Mem0 / Honcho |
+| `noop` | Cục bộ | Bản triển khai rỗng: các điểm gọi bộ nhớ vẫn giữ nguyên, không làm gì cả |
+
+Hai điều cần biết:
+
+- **Chế độ tool yêu cầu hỗ trợ tìm kiếm.** `mode: tool` cần công cụ `memory_search`, nên backend phải triển khai `search()`; một backend thiếu hàm này sẽ báo lỗi ngay lúc khởi động thay vì âm thầm trả về kết quả rỗng khi chạy.
+- **Custom backend gắn vào là chạy.** Tạo một package dưới `deerflow/agents/memory/backends/<name>/` công bố `MANAGER_CLASS = <lớp con MemoryManager của bạn>`, đặt `manager_class: <name>`, thế là xong. Đường dẫn import dạng dấu chấm (`pkg.mod:Cls`) cũng hoạt động.
+
+### Cách deermem được tích hợp
+
+deermem là backend mặc định và triển khai đầy đủ giao ước:
+
+- Factory `get_memory_manager()` đọc `manager_class: deermem` và truyền `backend_config` cùng một tập các **host hooks** (callback tracing Langfuse, LLM trích xuất mặc định, bộ lọc tin nhắn ẩn, chỉ số trích xuất) tới `DeerMem.from_config()` để lắp ráp instance.
+- Lưu trữ được phân ngăn theo `(user, agent)`: `memory.json` chỉ giữ các bản tóm tắt dùng chung và metadata phiên bản, mỗi fact là một tệp Markdown riêng (có YAML front matter), và một chỉ mục toàn văn SQLite FTS5 hỗ trợ `memory_search`.
+- Các lượt ghi được đưa vào hàng đợi khi `MemoryMiddleware` gọi `add()` sau mỗi lượt (có debounce và gom lô); quá trình tóm tắt kích hoạt xả khẩn cấp `add_nowait()` để trích xuất bộ nhớ từ các tin nhắn sắp bị nén. Mỗi snapshot khẩn cấp đang chờ được giữ riêng biệt, ngay cả khi một lần nén khác xảy ra trước khi quá trình trích xuất kết thúc. Một cảnh báo sẽ chỉ rõ cuộc hội thoại, người dùng và agent tại mốc 32 snapshot khẩn cấp đang chờ và mỗi lần tăng gấp đôi. Snapshot khẩn cấp vẫn bỏ qua giới hạn dung lượng hàng đợi; các cảnh báo này giúp tồn đọng trích xuất dễ quan sát mà không làm mất tin nhắn đã nén.
+- Bên trên đó là các năng lực quản trị fact, đều được đặt dưới `memory.backend_config`: rà soát lỗi thời (`staleness_review_enabled`, bật mặc định), cộng thêm các tùy chọn gộp bản sao gần giống lúc ghi (`fact_dedup_enabled`), hợp nhất (`consolidation_enabled`), chính sách loại bỏ khi đầy dung lượng (`fact_eviction_policy: hybrid-v1`; mặc định là `confidence`), và truy xuất nhận thức mức độ liên quan (`retrieval_relevance_enabled`).
+
+### Cách openviking được tích hợp
+
+OpenViking là một memory backend từ xa với sự phân chia trách nhiệm rạch ròi: **DeerFlow quản lý thời điểm ghi nhận, truy vấn hồi tưởng và con trỏ transcript; gói `langchain-openviking` quản lý truyền tải, chuyển đổi tin nhắn, gom lô và commit Session.**
+
+Ví dụ đơn người dùng:
+
+```yaml
+memory:
+  enabled: true
+  injection_enabled: true
+  manager_class: openviking
+  mode: middleware           # required: openviking supports middleware mode only
+  backend_config:
+    base_url: http://openviking:1933
+    owner_user_id: default   # use default when auth is disabled
+    api_key_env: OPENVIKING_API_KEY
+    failure_policy:
+      read: fail_open        # read failure returns empty results (raise aborts the turn)
+      write: log_and_drop
+    retrieval:
+      top_k: 8
+      score_threshold: 0.25
+      max_injection_chars: 12000
+```
+
+Ví dụ đa người dùng / đa tenant:
+
+```yaml
+memory:
+  enabled: true
+  injection_enabled: true
+  manager_class: openviking
+  mode: middleware
+  backend_config:
+    base_url: http://openviking:1933
+    user_credentials:
+      alice:
+        api_key_env: OPENVIKING_API_KEY_ALICE
+        tenant_id: acme
+      bob:
+        api_key_env: OPENVIKING_API_KEY_BOB
+        tenant_id: globex
+    # Or use credential_provider (+ credential_provider_config) / host_hooks["credential_provider"]
+    client_pool:
+      max_clients: 64
+      idle_ttl_seconds: 900.0
+```
+
+Ghi chú tích hợp:
+
+- **Cô lập đơn người dùng so với đa người dùng trong chế độ `api_key`**: chế độ đơn người dùng gắn một OpenViking USER API key (`api_key_env`) với `owner_user_id`. Chế độ đa người dùng sử dụng `user_credentials` (`api_key_env` hoặc `api_key`, kèm `tenant_id` tùy chọn) và/hoặc `credential_provider` động (`credential_provider` + `credential_provider_config`, hoặc `host_hooks["credential_provider"]` qua lập trình) cùng một `client_pool` LRU/TTL có giới hạn. Hai chế độ này loại trừ lẫn nhau (`owner_user_id` / `api_key_env`); người dùng chưa được ánh xạ, bị bỏ trống hoặc bị thu hồi sẽ fail-closed mà không quay về khóa khác hay biến `OPENVIKING_API_KEY` xung quanh.
+- **Một thread DeerFlow ánh xạ tới một OpenViking Session ổn định** (các yêu cầu không có phạm vi giữ hash phiên v1 trong khi `tenant_id` tạo ra các hash v2 tách biệt); các con trỏ cục bộ chỉ chứa hash và có giới hạn nằm dưới `{storage_path}/openviking/sessions/`.
+- **Chỉ hỗ trợ chế độ Middleware**: `auth_mode: trusted` / các header `account` vẫn chưa được hỗ trợ vì OpenViking suy ra tài khoản và người dùng ở phía máy chủ từ mỗi USER API key. Xem `docs/OPENVIKING.md` để biết đầy đủ ranh giới bảo mật, luân chuyển/thu hồi khóa và hướng dẫn khởi động.
+
+## Triển khai memory backend của riêng bạn
+
+Kết nối hệ thống bộ nhớ của riêng bạn (một cơ sở dữ liệu, dịch vụ nội bộ hoặc sản phẩm mới) chỉ mất bốn bước — không có gì khác trong DeerFlow phải thay đổi.
+
+### Bước 1: Tạo package backend
+
+Tạo một thư mục mới đặt tên theo backend của bạn dưới `backend/packages/harness/deerflow/agents/memory/backends/`. Chỉ cần tệp `__init__.py` của nó công bố thuộc tính `MANAGER_CLASS` (một lớp con của `MemoryManager`), factory sẽ tự động khám phá và đăng ký nó — tên thư mục chính là giá trị `manager_class` trong cấu hình.
+
+### Bước 2: Triển khai giao ước
+
+Tạo `mybackend/manager.py`:
+
+```python
+from deerflow.agents.memory.manager import MemoryManager
+
+
+class MyMemoryManager(MemoryManager):
+    # Declare search support (True only if you actually override search();
+    # a mismatch between the flag and the implementation fails at
+    # instantiation, so the two can never drift apart)
+    supports_search = True
+
+    @classmethod
+    def from_config(cls, backend_config, *, mode="middleware", **host_hooks):
+        # backend_config: the dict from memory.backend_config, yours to interpret
+        # host_hooks: optional host-provided capabilities (see below); ignore if unused
+        return cls(backend_config=backend_config, mode=mode)
+
+    def add(self, thread_id, messages, *, agent_name=None, user_id=None, trace_id=None):
+        """Mandatory: queue conversations for write (filtering/extraction is your private concern)."""
+
+    def get_context(self, user_id, *, agent_name=None, thread_id=None, query=None):
+        """Mandatory: return injection-ready text (how you retrieve and format is up to you)."""
+
+    def search(self, query, top_k=5, *, user_id=None, agent_name=None, category=None):
+        """Optional: return facts ranked by relevance (required for tool mode)."""
+```
+
+Chỉ `from_config` + `add` + `get_context` là bắt buộc. Mọi thứ khác đều tùy chọn với giá trị mặc định hợp lý:
+
+| Năng lực mong muốn | Phương thức cần ghi đè | Ghi chú |
+| --- | --- | --- |
+| Chế độ tool (`memory_search`, v.v.) | `search()` với `supports_search = True`, cộng thêm `get_memory()` và các phương thức CRUD fact bên dưới | Tính nhất quán giữa cờ và bản triển khai được kiểm tra lúc khởi tạo. Chế độ tool không cài `MemoryMiddleware`, nên các lượt ghi `add()` theo từng lượt sẽ dừng trừ khi bạn đặt `requires_passive_writes_in_tool_mode = True` (lệnh xả `add_nowait()` trước tóm tắt vẫn chạy và mặc định gọi `add()`); `memory_add` đọc `get_memory()` trước khi gọi `create_fact()` |
+| Kiểm tra / xóa sạch / nhập bộ nhớ | `get_memory()` / `clear_memory()` / `import_memory()` | Các thao tác chưa triển khai ném lỗi "not supported". Trả về cấu trúc tài liệu DeerMem để Gateway chuyển thành `MemoryResponse` (`version`, `lastUpdated`, `user`, `history`, và `facts` với các mục mang `id` và `content`) |
+| CRUD cấp độ fact | `create_fact()` / `update_fact()` / `delete_fact()` | Hậu thuẫn cho `memory_add` / `memory_update` / `memory_delete` trong chế độ tool. `create_fact` trả về `(memory_data, fact_id)`; ném `KeyError` cho fact id không xác định (HTTP 404) |
+| Ghi đệm (Buffered writes) | `add_nowait()` / `shutdown_flush()` / `cancel_by_agent()` | Mặc định chỉ gọi `add()`, báo xả hoàn tất và không hủy gì; ghi đè nếu `add()` của bạn có bộ đệm |
+| Làm nóng lúc khởi động (lập chỉ mục, encoder, …) | `warm()`, trả về `True` / `False` / `None` | `None` nghĩa là không có gì để làm nóng; log sẽ ghi trung thực là "skipped" |
+| Giải phóng kết nối và tài nguyên khác | `close()` | Được gọi khi tắt máy êm ái |
+| Tải lại cache | `reload_memory()` | Dành cho các backend có cache sau khi chỉnh sửa ngoài luồng |
+
+`backend/packages/harness/deerflow/agents/memory/backends/README.md` giải thích cấu trúc trả về của DeerMem và các cạm bẫy thường gặp, còn `backends/noop/` là một mẫu chạy được để sao chép.
+
+### Bước 3: Khai báo ngữ nghĩa lỗi và xung đột
+
+- Chính sách lỗi khi đọc được khai báo qua `read_failures_are_fatal_for_config()`: mặc định dễ tính (lỗi trả về văn bản rỗng); đặt `backend_config.failure_policy.read: fail_closed` khiến bên gọi hủy bỏ thay vì hạ cấp.
+- Ném `MemoryConflictError` cho các xung đột ghi bị mất lượt (Gateway ánh xạ thành HTTP 409) và `MemoryCorruptionError` cho lưu trữ không thể đọc (HTTP 500). Không bao giờ dựa vào việc khớp chuỗi thông báo lỗi.
+
+### Bước 4: Kích hoạt
+
+```yaml
+memory:
+  manager_class: mybackend   # i.e. backends/<folder name>
+```
+
+Bạn cũng có thể bỏ qua thư mục `backends/` và dùng trực tiếp đường dẫn dấu chấm: `manager_class: mypackage.mymodule:MyMemoryManager`. Dù theo cách nào, lỗi phân giải đều ném `ValueError` lúc khởi động — không có cơ chế dự phòng âm thầm.
+
+### Các host hook sẵn có
+
+`from_config` nhận một tập các năng lực mặc định của host trong `**host_hooks` — dùng những gì bạn cần:
+
+| Hook | Chức năng |
+| --- | --- |
+| `callbacks` | Một instance `MemoryCallbacks`: được kích hoạt quanh các lệnh gọi LLM của bạn; mặc định đưa quá trình trích xuất bộ nhớ lên thành một span Langfuse riêng |
+| `host_llm_factory` | Factory mô hình mặc định của host: dùng cho trích xuất không cần cấu hình khi backend của bạn không có mô hình riêng |
+| `should_keep_hidden_message` | Bộ lọc tin nhắn ẩn: mặc định chỉ các tin nhắn mang phản hồi làm rõ từ con người mới đi vào bộ nhớ |
+| `trace_context_manager` | Trình quản lý ngữ cảnh trace |
+| `extraction_callback` | Callback chỉ số trích xuất (mức dùng token, lọc độ tin cậy, tỷ lệ từ chối) |
+
+Không dùng hook nào cũng hoàn toàn hợp lệ (backend `noop` không dùng hook nào).
+
+### Quy ước kiểm thử
+
+Các bài kiểm thử riêng cho backend tuân theo quy ước đặt tên `backend/tests/test_<backend>_memory_backend.py`; các bài kiểm thử hiện có của deermem / mem0 / honcho / openviking là những mẫu tốt để tham khảo.
+
+## Cấu hình
+
+```yaml
+memory:
+  enabled: true
+  injection_enabled: true
+
+  # Backend selector: deermem (default) | noop | openviking | a dotted path to a custom
+  # MemoryManager subclass. Swap backend = drop a backends/<name>/ folder and
+  # set this (see backend/.../agents/memory/backends/).
+  manager_class: deermem
+
+  # Operation mode:
+  #   middleware - default; passive background extraction after each turn
+  #   tool - experimental; model calls memory_* tools directly
+  mode: middleware
+
+  # DeerMem-private knobs. These live under backend_config (NOT at the top
+  # level) because they are DeerMem-specific -- a different backend
+  # self-interprets its own backend_config. Unknown keys are ignored.
+  backend_config:
+    # Data root. Empty = deer-flow base_dir; per-user memory at
+    # {root}/users/{user_id}/memory.json. Absolute path = that root.
+    storage_path: ""
+
+    # Storage class (empty = FileMemoryStorage, the portable default; no importlib).
+    storage_class: ""
+
+    # Seconds to wait before processing queued memory updates (debounce)
+    debounce_seconds: 30
+
+    # LLM for memory extraction. Omit all fields = the host factory injects the
+    # app default model (mirrors the old model_name: null). Set explicitly to
+    # use a different/cheaper model.
+    model:
+      # provider: openai
+      # model: gpt-4o-mini
+      # api_key: $OPENAI_API_KEY
+      # base_url:               # optional, for OpenAI-compatible gateways
+      # temperature:            # optional
+
+    # Maximum number of facts to store
+    max_facts: 100
+
+    # Minimum confidence score required to store a fact (0.0–1.0)
+    fact_confidence_threshold: 0.7
+
+    # Maximum tokens to use for memory injection into system prompt
+    max_injection_tokens: 2000
+```
+
+## Backend OpenViking
+
+Đặt `manager_class: openviking` để gửi các lượt đã hoàn tất tới một máy chủ OpenViking độc lập và hồi tưởng bộ nhớ của nó thông qua adapter chính thức `langchain-openviking`. Nó hỗ trợ `memory.mode: middleware` ở cả chế độ đơn người dùng (`owner_user_id` + `api_key_env`) và chế độ cô lập đa người dùng / đa tenant theo nguyên tắc fail-closed (`user_credentials` hoặc `credential_provider` với `tenant_id` và `client_pool` tùy chọn); DeerMem vẫn là mặc định.
+
+Cấu hình đơn người dùng:
+
+```yaml
+memory:
+  enabled: true
+  injection_enabled: true
+  manager_class: openviking
+  mode: middleware
+  backend_config:
+    base_url: http://openviking:1933
+    owner_user_id: default
+    api_key_env: OPENVIKING_API_KEY
+    failure_policy:
+      read: fail_open
+      write: log_and_drop
+    retrieval:
+      top_k: 8
+      score_threshold: 0.25
+      max_injection_chars: 12000
+```
+
+Cấu hình đa người dùng / đa tenant (loại trừ lẫn nhau với `owner_user_id` và `api_key_env`):
+
+```yaml
+memory:
+  enabled: true
+  injection_enabled: true
+  manager_class: openviking
+  mode: middleware
+  backend_config:
+    base_url: http://openviking:1933
+    user_credentials:
+      alice:
+        api_key_env: OPENVIKING_API_KEY_ALICE
+        tenant_id: acme
+      bob:
+        api_key_env: OPENVIKING_API_KEY_BOB
+        tenant_id: globex
+    # Or resolve keys dynamically with credential_provider (+ credential_provider_config)
+    # or programmatic host_hooks["credential_provider"]
+    client_pool:
+      max_clients: 64
+      idle_ttl_seconds: 900.0
+```
+
+Dùng `owner_user_id: default` khi xác thực DeerFlow bị tắt trong các bản triển khai đơn người dùng. Đặt các khóa USER vào môi trường máy chủ (hoặc phân giải chúng qua `credential_provider`), không đặt trực tiếp trong `config.yaml`. Chế độ tin cậy `auth_mode` / các header `account` và truy cập bộ nhớ bằng root-key vẫn chưa được hỗ trợ vì OpenViking suy ra `account` và `user` ở phía máy chủ từ mỗi USER API key. Xem `docs/OPENVIKING.md` để biết đầy đủ ranh giới bảo mật, phạm vi session-ID, luân chuyển/thu hồi khóa và hướng dẫn khởi động.
+
+## Bộ nhớ toàn cục so với bộ nhớ theo từng agent
+
+DeerFlow giới hạn phạm vi tệp bộ nhớ theo người dùng và dữ kiện theo agent:
+
+- **Bộ nhớ theo người dùng**: `{base_dir}/users/{user_id}/memory.json` lưu giữ bản tóm tắt xuyên tác vụ của người dùng đó. `agent_name` không chọn một tệp bộ nhớ khác.
+- **Dữ kiện theo agent**: `{base_dir}/users/{user_id}/agents/{agent_name}/facts/` nằm cạnh tệp bộ nhớ của cùng người dùng đó, giữ cho các dữ kiện đã học của agent này tách biệt với agent khác. Phân đoạn `{agent_name}` được chuyển thành chữ thường, và tên bị giới hạn trong `A-Z`, `a-z`, `0-9` và `-`.
+
+Bên gọi không có `user_id` sẽ quay về gốc cũ không phân phạm vi `{base_dir}/memory.json` — xem nhánh `Legacy: no user_id` trong `deermem/core/paths.py`.
+
+`MemoryMiddleware` chọn thư mục facts của agent nào để đọc dựa trên `agent_name` đang hoạt động trong cấu hình yêu cầu.
+
+Tên agent dùng để lưu trữ bộ nhớ được kiểm tra hợp lệ theo `AGENT_NAME_PATTERN` để đảm bảo an toàn cho hệ thống tệp.
+
+## Vị trí lưu trữ
+
+Theo mặc định, các tệp bộ nhớ được lưu dưới thư mục gốc của backend:
+
+- Thư mục gốc: `backend/.deer-flow/` (thư mục trạng thái `runtime_home()`, có thể ghi đè bằng `DEER_FLOW_HOME`)
+- Bộ nhớ theo người dùng: `backend/.deer-flow/users/{user_id}/memory.json`
+- Dữ kiện theo agent: `backend/.deer-flow/users/{user_id}/agents/{agent_name}/facts/`
+
+Bạn có thể thay đổi thư mục gốc đó bằng `memory.backend_config.storage_path`, và giá trị phải là một **thư mục**: đường dẫn tuyệt đối được dùng làm thư mục gốc, đường dẫn tương đối được phân giải theo thư mục trạng thái, và giá trị rỗng giữ nguyên mặc định. Giá trị kiểu tệp (`storage_path: memory.json` từ trước khi trừu tượng hóa) sẽ bị bỏ qua kèm cảnh báo bởi `deerflow/config/memory_config.py`, còn giá trị trỏ tới một tệp đang tồn tại sẽ khiến `DeerMemConfig` ném lỗi khi khởi tạo.
+
+## Storage backend tùy chỉnh
+
+> Phần này nói về việc **thay thế tầng lưu trữ nội bộ của DeerMem** (nhẹ nhàng hơn — chỉ thay đổi *nơi* dữ liệu nằm). Để kết nối một hệ thống bộ nhớ hoàn toàn độc lập, xem [Triển khai memory backend của riêng bạn](#triển-khai-memory-backend-của-riêng-bạn) ở trên.
+
+Trường `storage_class` cho phép bạn thay thế tầng lưu trữ dựa trên tệp mặc định bằng một bản triển khai tùy chỉnh. Bất kỳ lớp nào kế thừa `MemoryStorage` (`deerflow.agents.memory.backends.deermem.deermem.core.storage`) và triển khai các phương thức `load()`, `reload()` và `save()` đều có thể được sử dụng:
+
+```yaml
+memory:
+  backend_config:
+    storage_class: mypackage.storage.RedisMemoryStorage
+```
+
+Giá trị là một đường dẫn `module.Class` dạng dấu chấm và lớp được khởi tạo theo dạng `cls(config)` — xem "Custom memory storage" trong mục Tùy biến (Customization) để biết giao diện đầy đủ.
+
+Nếu lớp đã cấu hình không thể import, không phải là lớp con của `MemoryStorage`, hoặc không thể khởi tạo, bộ nhớ sẽ **không** quay về `FileMemoryStorage`. Việc khởi tạo trình quản lý bộ nhớ sẽ ném lỗi thay vào đó:
+
+```
+ValueError: backend_config.storage_class='mypackage.storage.NotThere' failed to load: No module named 'mypackage'. Refusing to silently fall back because memory is persistent state.
+```
+
+được đưa ra dưới dạng `ValidationError` của pydantic từ hàm tạo của `DeerMem`, vì tầng lưu trữ được đấu nối trong `model_post_init()`.
+
+## Tắt bộ nhớ
+
+Để tắt hoàn toàn bộ nhớ:
+
+```yaml
+memory:
+  enabled: false
+```
+
+Để giữ việc lưu trữ bộ nhớ nhưng ngăn chèn vào system prompt:
+
+```yaml
+memory:
+  enabled: true
+  injection_enabled: false
+```
+
+<Cards num={2}>
+  <Cards.Card title="Cấu hình (Configuration)" href="/docs/harness/configuration" />
+  <Cards.Card title="Middlewares" href="/docs/harness/middlewares" />
+</Cards>

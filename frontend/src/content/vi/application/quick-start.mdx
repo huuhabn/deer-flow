@@ -1,0 +1,135 @@
+---
+title: Bắt đầu nhanh
+description: Hướng dẫn này giúp bạn khởi chạy DeerFlow App trên máy cục bộ bằng quy trình `make dev`. Gateway, Frontend và nginx sẽ khởi động cùng nhau và có thể truy cập qua một URL duy nhất.
+---
+
+import { Callout, Steps } from "nextra/components";
+
+# Bắt đầu nhanh
+
+<Callout type="info" emoji="⚡">
+  Khởi chạy DeerFlow App cục bộ trong khoảng 10 phút. Bạn cần một máy có
+  Python 3.12+, Node.js 22+ và ít nhất một API key của LLM.
+</Callout>
+
+Hướng dẫn này giúp bạn khởi chạy DeerFlow App trên máy cục bộ bằng quy trình `make dev`. Gateway, Frontend và nginx sẽ khởi động cùng nhau và có thể truy cập qua một URL duy nhất.
+
+## Yêu cầu tiên quyết
+
+Cài đặt Git, Make và các công cụ sau:
+
+| Công cụ | Phiên bản tối thiểu      |
+| ------- | ------------------------ |
+| Python  | 3.12                     |
+| uv      | mới nhất                 |
+| Node.js | 22                       |
+| pnpm    | 10                       |
+| nginx   | bất kỳ phiên bản gần đây |
+
+Trên macOS, cài đặt bằng `brew install python uv node pnpm nginx`. Trên Linux, sử dụng trình quản lý gói của bản phân phối bạn đang dùng.
+
+## Các bước thực hiện
+
+<Steps>
+
+### Clone repository
+
+```bash
+git clone https://github.com/bytedance/deer-flow.git
+cd deer-flow
+```
+
+### Kiểm tra công cụ
+
+Từ thư mục gốc của repository, chạy:
+
+```bash
+make check
+```
+
+### Cài đặt các gói phụ thuộc
+
+```bash
+make install
+```
+
+Lệnh này cài đặt cả các gói Python ở backend (qua `uv`) và các gói Node.js ở frontend (qua `pnpm`).
+
+### Tạo tệp cấu hình
+
+```bash
+make config
+```
+
+Lệnh này tạo `config.yaml` từ tệp mẫu và tạo các tệp `.env` ở thư mục gốc và frontend nếu chúng chưa tồn tại.
+
+Sau đó chỉnh sửa `config.yaml` để thêm ít nhất một model. Thay đổi tối thiểu là thêm một model vào mục `models:`:
+
+```yaml
+models:
+  - name: gpt-4o
+    use: langchain_openai:ChatOpenAI
+    model: gpt-4o
+    api_key: $OPENAI_API_KEY
+    request_timeout: 600.0
+    max_retries: 2
+    supports_vision: true
+```
+
+Thiết lập biến môi trường tương ứng trước khi khởi động:
+
+```bash
+export OPENAI_API_KEY=sk-...
+```
+
+Xem trang [Cấu hình ứng dụng](/docs/application/configuration) để biết các ví dụ với những nhà cung cấp model khác.
+
+### Khởi động tất cả dịch vụ
+
+```bash
+make dev
+```
+
+Lệnh này khởi động:
+
+- Gateway API và agent runtime nhúng sẵn trên cổng `8001`
+- Frontend trên cổng `3000`
+- nginx reverse proxy trên cổng `2026`
+
+Mở [http://localhost:2026](http://localhost:2026) trên trình duyệt của bạn.
+
+### Dừng tất cả dịch vụ
+
+```bash
+make stop
+```
+
+</Steps>
+
+## Điều gì xảy ra khi bạn chạy `make dev`
+
+- Các tiến trình dịch vụ đang chạy sẽ được dừng trước (an toàn khi chạy lại sau một lần khởi động bị gián đoạn).
+- Mỗi dịch vụ được khởi động ở chế độ nền và ghi log vào thư mục `logs/`.
+- nginx proxy toàn bộ lưu lượng qua cổng `2026`, nên bạn chỉ cần một URL duy nhất.
+
+Các tệp log:
+
+| Dịch vụ  | Tệp log              |
+| -------- | -------------------- |
+| Gateway  | `logs/gateway.log`   |
+| Frontend | `logs/frontend.log`  |
+| nginx    | `logs/nginx.log`     |
+
+<Callout type="tip">
+  Nếu có sự cố xảy ra, hãy kiểm tra các tệp log trước tiên. Hầu hết lỗi khởi
+  động (thiếu API key, lỗi phân tích cấu hình) đều xuất hiện trong{" "}
+  <code>logs/gateway.log</code>.
+</Callout>
+
+<Cards num={2}>
+  <Cards.Card
+    title="Hướng dẫn triển khai"
+    href="/docs/application/deployment-guide"
+  />
+  <Cards.Card title="Cấu hình" href="/docs/application/configuration" />
+</Cards>

@@ -1,0 +1,182 @@
+---
+title: Xử lý sự cố
+description: Các sự cố subagent được lập chỉ mục theo triệu chứng. Bất thường về trạng thái thẻ, lượt chạy bị chạm trần, từ chối năng lực, thiếu mục trong danh mục, mất phiên sandbox, ủy thác lặp lại và kết quả nghiệm thu ngoài ý muốn, mỗi mục kèm nguyên nhân, cách sửa và thay đổi liên quan.
+---
+
+import { Callout } from "nextra/components";
+
+# Xử lý sự cố
+
+Chương này được sắp xếp theo **những gì bạn nhìn thấy**. Mỗi mục cung cấp nguyên nhân, cách sửa và pull request đã đưa vào hoặc khắc phục hành vi đó để bạn đối chiếu với phiên bản của mình.
+
+## Thẻ và trạng thái
+
+### Một thẻ tác vụ con xoay mãi không dừng, hoặc lật lại trạng thái đang tiến hành sau khi tải lại trang
+
+**Nguyên nhân**: các phiên bản cũ suy ra trạng thái thẻ từ một cờ đang tải ở cấp thread, nên thẻ có thể giữ trạng thái đang chạy sau khi người dùng dừng giữa chừng. Hiện tại thẻ chỉ giữ trạng thái đang tiến hành khi lượt hiện tại đang tải hoặc đã có kết quả công cụ khớp, và bị đánh dấu thất bại trong các trường hợp khác ([#3639](https://github.com/bytedance/deer-flow/pull/3639)).
+
+**Cách sửa**: nếu tình trạng vẫn xảy ra sau khi nâng cấp, hãy kiểm tra xem lượt chạy có thực sự vẫn đang chạy không (`GET /api/threads/{thread_id}/runs`) và dừng cuộc hội thoại nếu cần.
+
+### Thẻ hiển thị thất bại nhưng câu trả lời của Lead Agent trông vẫn ổn
+
+Đây là hành vi bình thường. Một subagent thất bại chỉ là một kết quả công cụ thông thường; lượt chạy cha không trở thành `error`, và Lead Agent nhìn thấy văn bản lỗi rồi quyết định cách tiếp tục ([#5407](https://github.com/bytedance/deer-flow/pull/5407)). Hãy mở rộng thẻ và đọc dòng lỗi màu đỏ. Một nguyên nhân phổ biến là các subagent chạy song song dùng hết số lần thử lại do giới hạn tốc độ 429 từ provider; hãy hạ `max_concurrent_subagents` của ngữ cảnh request hoặc siết giới hạn burst trong cấu hình đồng thời LLM.
+
+### Kết quả bắt đầu bằng `Task Succeeded (capped: turn budget)`, hoặc phiên bản cũ báo `GraphRecursionError: Recursion limit of N reached`
+
+**Nguyên nhân**: subagent đã dùng hết `max_turns`. Trước đây nó kết thúc với `FAILED` và vứt bỏ phần việc đã làm xong; hiện tại nó giữ lại kết quả từng phần và đánh dấu là `turn_capped` ([#3949](https://github.com/bytedance/deer-flow/pull/3949), [#3980](https://github.com/bytedance/deer-flow/pull/3980)). Các phiên bản cũ cũng truyền nguyên văn `max_turns` làm giới hạn super-step của LangGraph, nên càng nhiều middleware thì càng ít lượt thực tế; từ [#5485](https://github.com/bytedance/deer-flow/pull/5485) nó được quy đổi từ số lượt thực tế.
+
+**Cách sửa**: tăng `subagents.agents.<name>.max_turns` cho subagent đó và tăng `timeout_seconds` đi kèm, nếu không lỗi sẽ chỉ chuyển từ hết lượt sang hết thời gian ([#3610](https://github.com/bytedance/deer-flow/pull/3610)).
+
+### Kết quả bị đánh dấu `token_capped` hoặc `loop_capped`
+
+**Nguyên nhân**: ngân sách token hoặc bộ phát hiện vòng lặp dựa trên hash đã dừng lượt chạy sau các lệnh gọi giống hệt nhau lặp lại mà không có tiến triển ([#3931](https://github.com/bytedance/deer-flow/pull/3931), [#3980](https://github.com/bytedance/deer-flow/pull/3980)).
+
+**Cách sửa**: trước tiên hãy kiểm tra dòng thời gian từng bước xem có cùng một lệnh gọi lặp lại không tiến triển hay không. Nếu thực sự cần thêm khối lượng công việc, hãy điều chỉnh `subagents.token_budget.max_tokens` hoặc một ngân sách công việc tường minh khác. Các mục tần suất tên công cụ trong log chỉ là chỉ số quan sát và không gây ra `loop_capped`; `loop_detection.tool_freq_overrides` chỉ tinh chỉnh các chỉ số đó. Lưu ý rằng trần token mặc định gắn với `summarization.enabled`; giá trị tường minh thì không.
+
+### Kết quả bị đánh dấu `model_length_capped`
+
+**Nguyên nhân**: provider đã dừng phản hồi của subagent tại giới hạn đầu ra của model, nên câu trả lời chưa hoàn chỉnh và mọi lệnh gọi công cụ trong phản hồi đó đã bị loại bỏ.
+
+**Cách sửa**: tăng giới hạn đầu ra (`max_tokens`) của model mà subagent sử dụng, hoặc yêu cầu đầu ra ngắn hơn, ví dụ bằng cách chia nhỏ tác vụ hoặc ghi nội dung dài ra tệp qua nhiều bước.
+
+### Trạng thái `failed` với lỗi `Reached max_turns=N`
+
+Đã hết lượt và tin nhắn trợ lý cuối cùng không có văn bản khả dụng nào; kết quả ghi `Task failed (capped: turn budget). Error: Reached max_turns=N`. Cách sửa giống như trên.
+
+## Năng lực và giới hạn
+
+### `Subagent execution capacity is full (3 running, 64 queued)`
+
+**Nguyên nhân**: năng lực toàn tiến trình đã đầy và hàng đợi đã đầy, hoặc `admission_policy: reject` ([#4998](https://github.com/bytedance/deer-flow/pull/4998)).
+
+**Cách sửa**: điều chỉnh `subagent_runtime.max_running`, `max_queued`, hoặc `admission_policy`, sau đó khởi động lại Gateway. Với AIO sandbox, hãy kiểm tra đồng thời `MAX_SHELL_SESSIONS`.
+
+### `Timed out after 300s waiting for a subagent execution slot`
+
+Lần ủy thác đã chờ lâu hơn `subagent_runtime.queue_timeout_seconds`. Hãy bổ sung thêm năng lực hoặc hạ mức đồng thời mỗi phản hồi.
+
+### Tin nhắn trợ lý kết thúc bằng `[SUBAGENT LIMIT REACHED]`
+
+Tổng số ủy thác của lượt chạy (`subagents.max_total_per_run`, mặc định 6) đã cạn kiệt ([#4115](https://github.com/bytedance/deer-flow/pull/4115)). Đây là cơ chế chặn có chủ đích để ngăn Lead Agent tung ra một đợt hợp lệ mới tại mỗi điểm kiểm tra lập kế hoạch. Chỉ lượt chạy hiện tại được tính; lịch sử thread cũ hơn không tiêu tốn hạn mức này. Hãy tăng giá trị (tối đa 50) khi cần nhiều hơn.
+
+### Chỉ muốn chạy một subagent tại một thời điểm, nhưng lại có hai subagent chạy
+
+Các phiên bản cũ kẹp ngưỡng sàn đồng thời ở mức 2. Từ [#4081](https://github.com/bytedance/deer-flow/pull/4081) ngưỡng sàn là 1, nên `max_concurrent_subagents: 1` được tuân thủ.
+
+## Danh mục và tính khả dụng
+
+### `Unknown subagent type 'xxx'. Available: ...`
+
+Kiểm tra theo thứ tự:
+
+1. Cuộc hội thoại có đang ở chế độ Ultra không, và cài đặt subagent của Custom Agent có đang là "no subagents" hoặc không chọn tên đó không ([#4887](https://github.com/bytedance/deer-flow/pull/4887)).
+2. Nếu tên là `bash`, xem mục tiếp theo.
+3. Một định nghĩa được quản lý có bị trùng tên với mục tích hợp sẵn hoặc `config.yaml` và do đó bị loại trừ hay không; Settings sẽ hiển thị dấu hiệu xung đột.
+4. Định nghĩa đó có đang bị tắt không (`enabled: false`).
+
+### `Bash subagent is disabled for LocalSandboxProvider`
+
+Hãy chuyển sang một sandbox provider cô lập để bật khả năng thực thi lệnh.
+
+### Subagent báo `Error: task is not a valid tool`
+
+Subagent đã suy diễn từ ngữ cảnh của cha rằng `task` tồn tại và cố gắng ủy thác tiếp. Công cụ này chưa bao giờ được đăng ký; [#4161](https://github.com/bytedance/deer-flow/pull/4161) đã thêm một khối `tool_restrictions` tường minh vào prompt của `general-purpose`. Các prompt của custom subagent cũng nên nêu rõ điều tương tự.
+
+## Sandbox
+
+### Các subagent chạy đồng thời gặp `404 Session not found`, hoặc trạng thái shell của chúng tràn sang nhau
+
+**Nguyên nhân**: các subagent dùng chung phiên shell ngầm định của AIO, hoặc số lượng phiên vượt quá giới hạn của image nên các phiên bị loại bỏ. [#5134](https://github.com/bytedance/deer-flow/pull/5134) cấp cho mỗi subagent execution lease và phiên bền vững riêng, và [#5178](https://github.com/bytedance/deer-flow/pull/5178) tự động nâng `MAX_SHELL_SESSIONS` lên `max_running + 1` khi con số đó vượt quá mặc định 10 của image và bạn chưa đặt giá trị; một giá trị tường minh thấp hơn `max_running + 1` sẽ bị từ chối với `ValueError`.
+
+**Cách sửa**: sau khi nâng cấp, hãy đảm bảo `sandbox.environment.MAX_SHELL_SESSIONS` không bị đặt tường minh thấp hơn `max_running + 1`. Ở chế độ provisioner, hãy nâng cấp cả provisioner nữa, nếu không Gateway sẽ báo rằng nó không trả về `max_shell_sessions`.
+
+### Sau khi một subagent kết thúc, mọi lệnh sandbox của các subagent khác đều thất bại
+
+Các phiên bản cũ giải phóng sandbox dùng chung khi bất kỳ subagent nào kết thúc. Từ [#5134](https://github.com/bytedance/deer-flow/pull/5134) provider chỉ được giải phóng khi lease cuối cùng rời đi.
+
+## Hành vi ủy thác
+
+### Cùng một tác vụ bị ủy thác lặp đi lặp lại
+
+**Nguyên nhân**: quá trình tóm tắt đã nén các kết quả `task` đã hoàn thành ra khỏi ngữ cảnh, khiến Lead Agent mất bằng chứng rằng công việc đã xong. [#3877](https://github.com/bytedance/deer-flow/pull/3877) đưa vào sổ cái ủy thác do hệ thống duy trì, được chèn lại trước mỗi lần gọi, và [#3887](https://github.com/bytedance/deer-flow/pull/3887) chuyển nó vào trạng thái thread để sống sót qua quá trình nén.
+
+**Cách sửa**: khi dựng graph trực tiếp bằng `create_deerflow_agent`, hãy đảm bảo phiên bản của bạn đã bao gồm [#5488](https://github.com/bytedance/deer-flow/pull/5488); trước đó chuỗi của factory thiếu `DurableContextMiddleware` và sổ cái không bao giờ được ghi.
+
+### Sau khi dừng, Lead Agent liên tục bị nhắc rằng tác vụ "đã được ủy thác, không lặp lại"
+
+Ủy thác đang tiến hành không có kết quả công cụ khi người dùng dừng, nên mục sổ cái giữ nguyên `in_progress` mãi mãi. Từ [#5507](https://github.com/bytedance/deer-flow/pull/5507) nó được chuyển sang `cancelled` khi lượt chạy tiếp theo bắt đầu.
+
+### Lead Agent ủy thác mọi thứ
+
+[#4384](https://github.com/bytedance/deer-flow/pull/4384) đã đổi prompt sang mặc định thực thi trực tiếp và chỉ ủy thác khi có lợi ích ròng rõ rệt. Nếu việc ủy thác vẫn diễn ra thường xuyên, hãy kiểm tra xem có system prompt tùy chỉnh nào của Lead Agent đang ghi đè chính sách đó không.
+
+### Subagent "quên" vai trò hoặc report contract của nó sau khi nén
+
+System prompt của subagent là tin nhắn đầu tiên trong trạng thái, và cơ chế nén dựa trên chỉ mục cũ đã tóm tắt mất nó. Từ [#5454](https://github.com/bytedance/deer-flow/pull/5454) quá trình nén giữ lại tường minh các system message.
+
+### Sau khi nén, provider trả về 400 phàn nàn rằng lịch sử bắt đầu bằng một tin nhắn trợ lý
+
+[#4040](https://github.com/bytedance/deer-flow/pull/4040) đã thêm `DurableContextMiddleware` trước bước tóm tắt trên chuỗi subagent để `summary_text` được chèn lại. Hãy nâng cấp.
+
+## Ngữ cảnh và skill
+
+### Subagent không nhìn thấy các custom skill của người dùng
+
+Các phiên bản cũ chỉ đọc danh mục skill toàn cục. Từ [#4356](https://github.com/bytedance/deer-flow/pull/4356) skill được tải theo danh tính người dùng của lượt chạy cha. Trước [#4497](https://github.com/bytedance/deer-flow/pull/4497), một skill khai báo `allowed-tools` có thể tước bỏ các công cụ thông thường như `write_file` khỏi subagent; hiện tại skill được kích hoạt lười, và `allowed-tools` chỉ là metadata tương thích — nó không bao giờ hạn chế hay cấp công cụ, ngay cả đối với một skill đã kích hoạt. Thẩm quyền công cụ nằm ở cấu hình công cụ của agent và phân quyền lúc chạy.
+
+### Subagent không biết ngày hôm nay, hoặc bị lệch một ngày
+
+Subagent nhận một lời nhắc `current_date` từ `SubagentDateContextMiddleware` ([#4797](https://github.com/bytedance/deer-flow/pull/4797)). Ngày được định dạng theo múi giờ server, và các container mặc định là UTC; hãy đặt biến môi trường `DEER_FLOW_DATE_TIMEZONE` thành một vùng IANA như `Asia/Shanghai` ([#5154](https://github.com/bytedance/deer-flow/pull/5154)).
+
+### Subagent không tìm thấy tệp tôi đã tải lên trước đó
+
+Các lần ủy thác `task` thông thường chỉ nhận được `list_uploaded_files` khi trạng thái `uploaded_files` của lượt chạy cha hợp lệ ([#5170](https://github.com/bytedance/deer-flow/pull/5170)). Các worker của `batch_task` không bao giờ có công cụ này. Bạn cũng có thể đưa trực tiếp đường dẫn dưới `/mnt/user-data/uploads/` vào trong `prompt`.
+
+## Nghiệm thu và biên nhận
+
+### Danh sách kiểm tra báo `UNVERIFIED` mặc dù tệp có tồn tại
+
+Kiểm tra từng điểm sau:
+
+- Đường dẫn có phân giải nằm dưới workspace hoặc outputs của thread không. Mọi nơi khác đều là `UNVERIFIED`.
+- Nó có phải là symlink không. Một liên kết trong local sandbox trỏ ra ngoài, hoặc bất kỳ liên kết nào trên remote sandbox, đều không được đi theo.
+- Một tệp rỗng trên remote sandbox bị phân loại nhầm là tệp không thường (non-regular) trước [#5559](https://github.com/bytedance/deer-flow/pull/5559); sau bản vá này, `exists` và `file_written` đạt cho tệp rỗng còn `non-empty` tường minh là không đạt.
+- Tệp lớn hơn 50.000 byte, nên chỉ có đầu dò kích thước chạy; kích thước không xác định được là `UNVERIFIED`.
+- Cách diễn đạt có thuộc một trong bốn dạng chuẩn không. Các điều kiện ngôn ngữ tự nhiên khác không bao giờ được kiểm tra.
+
+### `tests_passed` không đạt mặc dù các bài test đã vượt qua
+
+Kiểm tra xem bản ghi có chứa một lần thực thi bash **thành công** với văn bản lệnh đầy đủ không; rằng nó không chạy trong một persistent shell session (không được tính, vì không thể chứng minh trạng thái trước đó là sạch); và đầu ra có hiển thị bản tóm tắt test đạt mà không có dạng thất bại hay không có test nào không. Cửa sổ bằng chứng là 20 lần thực thi bash cuối cùng và 1.000 ký tự đầu ra cuối cùng.
+
+### Trên Windows các bài test nghiệm thu thu thập thất bại, hoặc một lệnh `cd` ngoài phạm vi được tính là bằng chứng hợp lệ
+
+[#5162](https://github.com/bytedance/deer-flow/pull/5162) chuẩn hóa đường dẫn theo ngữ nghĩa POSIX trên mọi máy chủ và nhận diện các đường dẫn có ký tự ổ đĩa.
+
+### Sổ cái hiển thị `citations: UNVERIFIED — action claims without receipt citations`
+
+Báo cáo của subagent không trích dẫn biên nhận `[rN]` nào nhưng lại mô tả các hành động. Đây không phải lỗi, chỉ là thiếu bằng chứng. Nếu một custom subagent ghi đè định dạng đầu ra, hãy đảm bảo không có gì xung đột với report contract; đồng thời kiểm tra xem `verification.receipts_enabled` có bị tắt hay không.
+
+## Khả năng quan sát
+
+### Các trace của subagent bị thiếu trong Langfuse
+
+Các span của subagent thuộc về phiên của thread cha với tên trace `subagent:<name>` ([#3611](https://github.com/bytedance/deer-flow/pull/3611)). Hãy tìm dưới thread cha trong chế độ xem Sessions, hoặc lọc theo thẻ `subagent:<name>`.
+
+### Toàn bộ mức sử dụng token bị tính vào model của Lead Agent
+
+Từ [#3658](https://github.com/bytedance/deer-flow/pull/3658) mức sử dụng được phân bổ cho đúng model thực tế. Các lượt chạy cũ không có chi tiết phân tách theo từng model vẫn quay về dùng tên model cấp lượt chạy.
+
+### Các bước tác vụ con biến mất sau khi tải lại trang
+
+Các bước được điền lại từ các sự kiện lượt chạy `subagent.step`. Kiểm tra xem kho sự kiện có ghi được không và xem cảnh báo hoàn tất `subagent history incomplete` của lượt chạy. Chỉ những lần ghi được xác nhận tường minh là chưa commit mới được đưa lại vào bộ đệm để thử lại (bao gồm lỗi DB tạm thời trước khi commit và rollback I/O JSONL thành công). Ba lần thử thất bại liên tiếp, một lỗi mơ hồ, hoặc việc hủy kho lưu trữ sẽ dừng việc lưu trữ sự kiện subagent cho lượt chạy đó và giải phóng các payload đang chờ. Truyền phát trực tiếp vẫn tiếp tục, nhưng lịch sử khi tải lại có thể không đầy đủ. Bước hoàn tất ghi log số lượng sự kiện chưa xác nhận và bị bỏ qua kèm một mẫu giới hạn các task ID bị ảnh hưởng. Một lô chưa xác nhận có thể đã được lưu trữ rồi; số lượng đó không phải là số lượng sự kiện chắc chắn bị mất.
+
+### Trang chat đột nhiên chỉ hiển thị cuộc hội thoại của subagent
+
+Các khung stream của subgraph đã giả mạo thành khung gốc. Đã được sửa trong [#4407](https://github.com/bytedance/deer-flow/pull/4407) cùng với việc kế thừa namespace từ [#4215](https://github.com/bytedance/deer-flow/pull/4215). Hãy nâng cấp.
+
+<Callout type="tip">
+  Hãy bắt đầu mọi cuộc điều tra với hai id: `tool_call_id` của thẻ tác vụ, và
+  trace id ngắn được in dạng `[trace=...]` trong log Gateway. Id đầu tiên dùng
+  để truy vấn sự kiện lượt chạy; id thứ hai dùng để ghép nối đầu ra log của một
+  lần ủy thác.
+</Callout>

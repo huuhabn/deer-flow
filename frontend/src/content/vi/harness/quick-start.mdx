@@ -1,0 +1,118 @@
+---
+title: Bắt đầu nhanh
+description: Tìm hiểu cách tạo và chạy một DeerFlow agent với create_deerflow_agent, từ thiết lập mô hình đến streaming phản hồi.
+---
+
+import { Callout, Steps } from "nextra/components";
+
+# Bắt đầu nhanh
+
+<Callout type="info" emoji="🚀">
+  Hướng dẫn này chỉ cho bạn cách xây dựng và chạy một DeerFlow agent bằng Python
+  với <code>create_deerflow_agent</code>.
+</Callout>
+
+Cách nhanh nhất để hiểu DeerFlow Harness là tạo một agent trực tiếp trong mã nguồn. Phần bắt đầu nhanh này sẽ đi qua việc thiết lập mô hình, tạo agent và stream phản hồi.
+
+## Điều kiện tiên quyết
+
+DeerFlow Harness yêu cầu Python 3.12 trở lên. Gói này nằm trong repository `deerflow` tại đường dẫn `backend/packages/harness`.
+
+Nếu bạn đang làm việc từ bản clone của repository:
+
+```bash
+cd backend
+uv sync
+```
+
+Bạn cũng sẽ cần một instance chat model từ gói nhà cung cấp LangChain mà bạn muốn sử dụng.
+
+## Tạo agent đầu tiên của bạn
+
+<Steps>
+
+### Import hàm factory và model
+
+```python
+from deerflow.agents import create_deerflow_agent
+from langchain_openai import ChatOpenAI
+```
+
+### Khởi tạo model
+
+```python
+model = ChatOpenAI(
+    model="gpt-4o",
+    api_key="YOUR_OPENAI_API_KEY",
+)
+```
+
+### Tạo agent
+
+```python
+agent = create_deerflow_agent(model)
+```
+
+Hàm này trả về một LangGraph agent đã được biên dịch với chuỗi middleware mặc định của DeerFlow.
+
+### Stream phản hồi
+
+```python
+for event in agent.stream(
+    {"messages": [{"role": "user", "content": "Explain what DeerFlow Harness is."}]},
+    stream_mode=["messages", "values"],
+):
+    print(event)
+```
+
+</Steps>
+
+## Thêm công cụ hoặc hành vi
+
+Bạn có thể tùy biến agent bằng cách truyền thêm tools, system prompt, runtime features, middleware hoặc một checkpointer.
+
+```python
+from deerflow.agents import RuntimeFeatures, create_deerflow_agent
+
+agent = create_deerflow_agent(
+    model,
+    system_prompt="You are a concise research assistant.",
+    features=RuntimeFeatures(subagent=True, memory=False),
+    plan_mode=True,
+    name="research-agent",
+)
+```
+
+Các tham số phổ biến:
+
+| Tham số            | Mô tả                                                            |
+| ------------------ | ---------------------------------------------------------------- |
+| `tools`            | Các công cụ bổ sung khả dụng cho agent                           |
+| `system_prompt`    | System prompt tùy chỉnh                                          |
+| `features`         | Bật hoặc thay thế các tính năng runtime tích hợp sẵn             |
+| `extra_middleware` | Chèn middleware tùy chỉnh vào chuỗi mặc định                     |
+| `plan_mode`        | Bật theo dõi tác vụ kiểu Todo                                    |
+| `checkpointer`     | Lưu trữ bền vững trạng thái agent giữa các lần chạy              |
+| `name`             | Tên logic của agent                                              |
+
+## Khi nào nên dùng DeerFlowClient
+
+`create_deerflow_agent()` là hàm factory cấp thấp của SDK khi bạn muốn làm việc trực tiếp với đồ thị agent đã biên dịch.
+
+Hãy sử dụng `DeerFlowClient` khi bạn muốn giao diện ứng dụng nhúng ở cấp cao hơn, chẳng hạn như:
+
+- các hàm hỗ trợ trò chuyện theo thread,
+- các API quản lý model / skills / memory,
+- tải tệp lên và quản lý artifacts,
+- định dạng phản hồi tương tự Gateway.
+
+## Bước tiếp theo
+
+<Cards num={3}>
+  <Cards.Card
+    title="Nguyên lý thiết kế"
+    href="/docs/harness/design-principles"
+  />
+  <Cards.Card title="Lead Agent" href="/docs/harness/lead-agent" />
+  <Cards.Card title="Cấu hình" href="/docs/harness/configuration" />
+</Cards>

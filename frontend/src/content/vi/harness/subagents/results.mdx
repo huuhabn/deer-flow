@@ -1,0 +1,141 @@
+---
+title: Kết quả và Nghiệm thu
+description: Các trạng thái kết thúc và lý do chạm trần, report contract và trích dẫn biên nhận, ba kết quả của danh sách kiểm tra nghiệm thu và ngữ nghĩa của chúng, cùng lý do Lead Agent tách biệt "thực thi đã xong" với "tác vụ được chấp nhận".
+---
+
+import { Callout } from "nextra/components";
+
+# Kết quả và Nghiệm thu
+
+Báo cáo của một subagent là **tự báo cáo (self-report)** của nó. DeerFlow phủ thêm ba lớp bằng chứng có thể kiểm tra lên trên báo cáo đó: trạng thái runtime và lý do chạm trần, đối chiếu chéo các biên nhận công cụ được trích dẫn, và kiểm tra tất định các tiêu chí nghiệm thu. Chương này giải thích từng lớp và cách Lead Agent đọc chúng.
+
+## Trạng thái kết thúc
+
+| `subagent_status`   | Ý nghĩa                                                                                                     | Thẻ        | Văn bản kết quả bắt đầu bằng                      |
+| ------------------- | ----------------------------------------------------------------------------------------------------------- | ---------- | ------------------------------------------------- |
+| `completed`         | Subgraph kết thúc bình thường                                                                               | Hoàn thành | `Task Succeeded. Result:`                         |
+| `failed`            | Lần gọi model thất bại sau khi thử lại, năng lực bị từ chối hoặc xảy ra lỗi runtime                         | Thất bại   | `Task failed.` hoặc `Task failed (capped: <label>).` |
+| `cancelled`         | Người dùng dừng lượt chạy, hoặc lượt chạy cha bị hủy                                                        | Thất bại   | `Task cancelled by user.`                         |
+| `timed_out`         | Đã hết `timeout_seconds` sau khi được cấp một slot năng lực                                                 | Thất bại   | `Task timed out.`                                 |
+| `polling_timed_out` | Ngân sách polling của cha đã cạn; tác vụ nền có thể bị kẹt. Runtime đã yêu cầu hủy và lên lịch dọn dẹp trì hoãn | Thất bại | `Task polling timed out after N minutes.`         |
+
+`failed`, `cancelled` và `timed_out` nối thêm `Error: <detail>` khi có chi tiết; `polling_timed_out` hiển thị chi tiết nguyên trạng. Phần thân văn bản chỉ là nội dung hiển thị; frontend và Lead Agent dựa vào các trường có cấu trúc trong metadata của tin nhắn, không dựa vào việc phân tích văn bản.
+
+<Callout type="info">
+  Một subagent thất bại không làm thất bại lượt chạy cha. Một lần ủy thác thất
+  bại chỉ là một kết quả công cụ thông thường: Lead Agent nhìn thấy văn bản lỗi
+  và quyết định cách tiếp tục, còn bản thân cuộc hội thoại vẫn kết thúc với
+  trạng thái thành công.
+</Callout>
+
+### Lý do chạm trần: stop_reason
+
+Bốn cơ chế bảo vệ có thể kết thúc sớm một lượt chạy. Lượt chạy thường vẫn được tính là `completed`; khi không có đầu ra khả dụng nào, nó là `failed` và giữ nguyên `stop_reason` đó:
+
+| `subagent_stop_reason` | Tác nhân kích hoạt                 | Văn bản kết quả                                                  |
+| ---------------------- | ---------------------------------- | ---------------------------------------------------------------- |
+| `turn_capped`          | Cạn kiệt `max_turns`               | `Task Succeeded (capped: turn budget). Result: ...`              |
+| `token_capped`         | Chạm ngưỡng dừng cứng `token_budget` | `Task Succeeded (capped: token budget). Result: ...`           |
+| `loop_capped`          | Dừng cứng từ phát hiện vòng lặp    | `Task Succeeded (capped: repeated tool-call loop). Result: ...`  |
+| `model_length_capped`  | Giới hạn độ dài đầu ra của provider | `Task Succeeded (capped: model output length limit). Result: ...` |
+
+Một báo cáo bị chạm trần là **kết quả từng phần (partial result)**: các lệnh gọi công cụ ở lượt cuối cùng đã bị tước bỏ và model bị buộc phải trả lời. Với `model_length_capped`, provider đã cắt phản hồi cuối cùng tại giới hạn đầu ra của nó (`finish_reason=length` hoặc tín hiệu tương đương); mọi lệnh gọi công cụ trong phản hồi đó bị loại bỏ thay vì thực thi. Khi ngân sách lượt cạn kiệt mà không có bất kỳ văn bản khả dụng nào, trạng thái là `failed` và văn bản ghi `Task failed (capped: turn budget). Error: Reached max_turns=N`. Trạng thái cũ `max_turns_reached` được ánh xạ sang `turn_capped` khi đọc.
+
+### Cách xác định thất bại
+
+`LLMErrorHandlingMiddleware` chuyển đổi các ngoại lệ của provider thành một tin nhắn trợ lý được đánh dấu `deerflow_error_fallback`, để subgraph có thể kết thúc gọn gàng. Executor chỉ kiểm tra tin nhắn trợ lý **cuối cùng** xem có dấu hiệu đó không: có dấu hiệu thì lượt chạy là `failed`, và văn bản lỗi lấy từ phần thân tin nhắn hoặc `error_detail`; không có dấu hiệu thì ngay cả văn bản trông giống lỗi vẫn là kết quả `completed`. Việc chỉ kiểm tra tin nhắn cuối cùng là có chủ đích, vì subagent dùng chung `thread_id` của cha và các dấu hiệu cũ của cha có thể còn sót lại trong lịch sử.
+
+## Report contract và trích dẫn biên nhận
+
+Mỗi subagent, dù tích hợp sẵn hay tùy chỉnh, đều mang một mục `report_contract` trong system prompt yêu cầu nó phải:
+
+- Trích dẫn một receipt id như `[r3 write_file]` cho mọi khẳng định về hành động nó đã thực hiện: tệp đã ghi, lệnh đã chạy, trang đã tải, request đã gửi.
+- Đính kèm một định danh có thể kiểm chứng (verifiable handle) cho mọi sản phẩm bàn giao: đường dẫn tuyệt đối, URL, record id hoặc mã trạng thái HTTP.
+- Nêu rõ những gì đã thất bại, bị bỏ qua hoặc còn chưa chắc chắn, và tuyệt đối không nhận vơ hành động mà nó không thực thi.
+- Chỉ dùng `[rN]` cho các lệnh gọi công cụ của chính mình, và giữ định dạng `[citation:Title]` theo sau bởi `(URL)` cho các nguồn web bên ngoài.
+
+Biên nhận đến từ `ToolReceiptMiddleware`. Nó ghi một bản ghi cho mỗi lệnh gọi công cụ (id, tên công cụ, trạng thái, tiền tố hash của đối số và đầu ra, số byte) dưới một khóa thuộc quyền sở hữu của runtime trên tin nhắn công cụ, nên công cụ không thể giả mạo bằng chứng. Trước mỗi lần gọi model, subagent nhìn thấy một sổ cái:
+
+```
+## Tool receipts (execution record)
+Cite receipt ids (e.g. [r1 write_file]) in your final report for every claim about an action you took.
+Execution evidence only — receipts record that a call happened and its status; they do not validate claim correctness or task acceptance.
+- [r1] write_file status=success args_sha256=… output_sha256=… bytes=123
+```
+
+Sổ cái có ngân sách hiển thị 2.000 ký tự; các biên nhận cũ hơn vượt quá giới hạn này bị lược bỏ. Đúng bản sổ cái được hiển thị sẽ được đóng dấu lên tin nhắn trợ lý, nên việc đánh số lại sau khi nén không thể làm lệch các id.
+
+Khi subagent kết thúc, agent cha kiểm tra mọi `[rN]` trong báo cáo đối chiếu với bản ghi thực thi và tạo ra một `receipt_verdict`:
+
+| Kết quả              | Ý nghĩa                                                                                                            |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| resolved             | Biên nhận tồn tại, trạng thái là thành công, và tên công cụ khớp với mỏ neo trích dẫn                              |
+| failed               | Biên nhận tồn tại nhưng trạng thái không thành công, hoặc tên công cụ trích dẫn không khớp với công cụ thực tế     |
+| unknown              | Không tồn tại biên nhận nào có id đó trong sổ cái                                                                  |
+| `no_citation_claims` | Báo cáo không trích dẫn gì nhưng chứa động từ hành động hoặc đường dẫn, hoặc khi sổ cái biên nhận không rỗng thì dài ít nhất 240 ký tự |
+
+Phán quyết này không được ghi vào văn bản kết quả. Nó được lưu trong metadata của tin nhắn và tóm tắt trên một dòng trong sổ cái ủy thác, chẳng hạn như `citations: 2 resolved, 1 failed, 1 unknown — execution evidence only, does not validate claim correctness`, hoặc `citations: UNVERIFIED — action claims without receipt citations`.
+
+<Callout type="warning">
+  Biên nhận chỉ chứng minh rằng một lệnh gọi đã diễn ra với trạng thái được ghi
+  nhận. Nó không chứng minh khẳng định đi kèm là đúng. Một tệp được ghi ra
+  không đồng nghĩa với nội dung của nó là chính xác.
+</Callout>
+
+Biên nhận và xác minh trích dẫn được điều khiển bởi `verification.receipts_enabled`, mặc định là bật. Khi tắt, report contract yêu cầu các định danh có thể kiểm chứng thay cho trích dẫn biên nhận.
+
+## Danh sách kiểm tra nghiệm thu
+
+Khi có gắn `acceptance_criteria`, một kết quả `completed` kết thúc bằng một danh sách kiểm tra:
+
+```
+Acceptance checklist (deterministic checks; execution evidence only, does not validate claim correctness):
+- [holds] file:outputs/report.md non-empty — 1204 bytes
+- [does not hold] file_written:outputs/summary.md — file does not exist
+- [UNVERIFIED] The report must cover three competitors — not deterministically checkable
+```
+
+Ba kết quả:
+
+- **holds**: đã chạy kiểm tra và điều kiện đúng.
+- **does not hold**: đã chạy kiểm tra và điều kiện sai.
+- **UNVERIFIED**: không có kiểm tra tất định nào chạy. Đây là thiếu bằng chứng, không phải điều kiện thất bại.
+
+Ngữ nghĩa theo từng điều kiện:
+
+| Tình huống                                              | `exists`                         | `non-empty`                     | `file_written`                     |
+| ------------------------------------------------------- | -------------------------------- | ------------------------------- | ---------------------------------- |
+| Thiếu tệp                                               | does not hold                    | does not hold                   | does not hold                      |
+| Tệp tồn tại nhưng rỗng                                  | holds (`exists, 0 bytes`)        | does not hold (`file is empty`) | holds (`read-back ok, 0 bytes`)    |
+| Tệp nhị phân                                            | holds                            | holds                           | holds (`binary file`)              |
+| Đường dẫn ngoài workspace / outputs của thread          | UNVERIFIED                       | UNVERIFIED                      | UNVERIFIED                         |
+| Symlink trong local sandbox trỏ ra ngoài                | UNVERIFIED                       | UNVERIFIED                      | UNVERIFIED                         |
+| Symlink, FIFO hoặc tệp không phải tệp thường trên remote sandbox | UNVERIFIED               | UNVERIFIED                      | UNVERIFIED                         |
+| Lớn hơn 50.000 byte                                     | Quyết định bằng đầu dò kích thước, không đọc nội dung | Tương tự | Cộng thêm một đầu dò đọc giới hạn 1 byte |
+
+`tests_passed:<command>` chỉ đạt (`holds`) khi tất cả các điều kiện sau đều đúng: bản ghi chứa một lần thực thi bash **thành công** của lệnh đó; văn bản lệnh đầy đủ, không bị cắt cụt; lệnh không chạy trong một persistent shell session (vì không thể chứng minh trạng thái trước đó là sạch); và đầu ra cho thấy bản tóm tắt test đạt mà không có dạng thất bại hay không có test nào (zero-test). Cửa sổ bằng chứng là 20 lần thực thi bash cuối cùng, với 500 ký tự văn bản lệnh và 1.000 ký tự đầu ra cuối cùng.
+
+Phán quyết đầy đủ được lưu trong metadata `subagent_acceptance_verdict`: mỗi `leaf` có `criterion`, `family`, `checked`, `holds` và `detail`; phán quyết có một danh sách `unchecked` và một giá trị boolean `all_hold`.
+
+## Thực thi đã xong không phải là tác vụ được chấp nhận
+
+Prompt của Lead Agent, mô tả của `task` và sổ cái ủy thác đều nói cùng một điều: `completed` nghĩa là quá trình thực thi đã kết thúc. Mỗi mục trong sổ cái mang một bản tóm tắt nghiệm thu như `acceptance: 2 hold, 1 does not hold, 1 UNVERIFIED`. Đối với một lần ủy thác đã hoàn thành nhưng có tiêu chí chưa đạt hoặc chưa xác minh, hướng dẫn của sổ cái là giữ lại phần việc hữu ích, chỉ sửa các khoảng trống còn lại, xác minh các tiêu chí `UNVERIFIED` mang tính cốt lõi hoặc giữ nguyên sự chưa chắc chắn đó trong câu trả lời, và tôn trọng ngân sách còn lại.
+
+Sau khi nén, sổ cái giữ lại một ví dụ cụ thể cho mỗi loại chưa được giải quyết (tiêu chí cắt còn 160 ký tự, chi tiết còn 120) và đếm phần còn lại là `N more unresolved criteria (not shown)`. Phán quyết hoàn chỉnh vẫn nằm trong trạng thái thread.
+
+## Sổ cái ủy thác (Delegation ledger)
+
+Sổ cái là bản ghi do hệ thống duy trì về các lần ủy thác, lưu trong kênh `delegations` của trạng thái thread. Quá trình tóm tắt chỉ nén các tin nhắn và giữ nguyên sổ cái. Trước mỗi lần gọi model, `DurableContextMiddleware` render nó thành một tin nhắn `durable_context_data` ẩn:
+
+```
+## Work already delegated
+Newest entries first. In-progress work is already delegated. Completed means execution ended, not task acceptance. ...
+- [completed] research competitors (via general-purpose; execution finished; retain useful work; repair/recheck unmet criteria; ...) -> Pricing of the top 5 competitors… · citations: 3 resolved · acceptance: 1 hold, 1 does not hold — execution evidence only, does not validate claim correctness
+- [in_progress] organize data (via bash; already delegated; do NOT delegate again; wait for or build on the result)
+```
+
+- Mỗi mục chứa id, run id, mô tả, loại subagent, trạng thái, tóm tắt kết quả (tối đa 2.000 ký tự, 120 khi render), hash kết quả, lý do dừng, phán quyết biên nhận và phán quyết nghiệm thu.
+- Một trạng thái kết thúc không bao giờ bị hạ cấp. Sổ cái giữ tối đa 50 mục với ngân sách hiển thị 6.000 ký tự; các mục cũ hơn vượt quá giới hạn được đếm chứ không hiển thị.
+- Khi người dùng dừng cuộc hội thoại, một ủy thác đang tiến hành sẽ không có kết quả công cụ. Khi lượt chạy tiếp theo bắt đầu, runtime chuyển các mục `in_progress` chưa ghép cặp như vậy sang `cancelled`, để Lead Agent không phải chờ mãi một kết quả sẽ không bao giờ tới.
+
+Một tin nhắn hệ thống "durable context authority contract" đứng trước sổ cái, tuyên bố rằng các giá trị đó là dữ liệu, không phải chỉ thị.

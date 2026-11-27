@@ -1,0 +1,200 @@
+---
+title: Bộ nhớ đệm lịch sử
+description: Bộ nhớ đệm lịch sử chế độ delta — vị trí của nó, hình dạng mục nhập và lập luận bất biến, mọi trường database.checkpoint_cache cùng giá trị mặc định và dự phòng biến môi trường, ngữ nghĩa xóa sạch và lỗi redis, thống kê và giới hạn bộ nhớ đệm accessor-graph đã biên dịch.
+---
+
+import { Callout } from "nextra/components";
+
+# Bộ nhớ đệm lịch sử
+
+Trong chế độ `delta`, một thao tác đọc không có sẵn danh sách thông điệp để trả về: nó tái tạo danh sách bằng cách chạy lại các writes tổ tiên ngược về `_DeltaSnapshot` gần nhất (xem [Tần suất Snapshot](/docs/harness/checkpoints/cadence)). Quá trình duyệt đó là chi phí tái tạo (materialization cost). Bộ nhớ đệm lịch sử lưu các lịch sử đã tái tạo để lần đọc tiếp theo chỉ tốn một lần tra cứu thay vì duyệt lại, và nó bọc lấy saver thô trên đường dẫn delta.
+
+<Callout type="info">
+  Bộ nhớ đệm này chỉ phục vụ hiệu năng. Không có gì về tính đúng đắn phụ thuộc vào nó: không có
+  trường nào ở đây bị đóng băng, không trường nào phải khớp nhau giữa các worker, và một bộ nhớ đệm đầy,
+  một bộ nhớ đệm rỗng hay không có bộ nhớ đệm đều phải tái tạo ra trạng thái giống hệt nhau.
+</Callout>
+
+## Vị trí của bộ nhớ đệm
+
+| Đường dẫn | Lớp bọc (Wrapper) | Backend |
+| --- | --- | --- |
+| Gateway / bất đồng bộ | `CachedHistorySaver` bọc lấy saver đã chọn khi chế độ hiệu lực là `delta`; vòng đời của bộ nhớ đệm bằng với context manager của checkpointer | `memory` hoặc `redis` |
+| Embedded / TUI (đồng bộ) | `_wrap_sync_if_delta` chỉ bọc với backend bộ nhớ | Chỉ `memory` |
+| Chế độ `full` | Không có lớp bọc nào cả — không có gì để tái tạo | — |
+
+`CachedHistorySaver` ghi đè chính xác một hành vi, `get_delta_channel_history` / `aget_delta_channel_history`. Mọi thứ khác — đọc tuple, ghi, liệt kê, sao chép, xóa, cắt tỉa — được ủy quyền cho saver bên trong nguyên vẹn. Đường dẫn đồng bộ dùng chung một bộ nhớ đệm cục bộ theo tiến trình và tạo lại nó khi `max_entries` hoặc tiền tố khóa suy xuất thay đổi, vì các mục dưới tiền tố cũ sẽ không thể truy cập được và không còn được bao phủ bởi thao tác xóa sạch (purge) theo thread.
+
+`redis` trên đường dẫn đồng bộ bị từ chối thẳng: `database.checkpoint_cache.type 'redis' is not supported on the sync checkpointer path (TUI/embedded); use 'memory'.`
+
+## Hình dạng mục nhập
+
+Một mục nhập là một dict có hình dạng `DeltaChannelHistory`, chính xác là thứ mà saver thô sẽ trả về cho checkpoint và kênh đó:
+
+| Trường | Ý nghĩa |
+| --- | --- |
+| `writes` | Các delta trên đường đi cho một kênh, từ cũ nhất đến mới nhất, dưới dạng các tuple `PendingWrite`. Luôn hiện diện, có thể rỗng. Các writes lưu tại chính checkpoint đích đang ở trạng thái chờ cho super-step tiếp theo và bị loại khỏi lịch sử của chính nó. |
+| `seed` | Giá trị đã lưu tại tổ tiên gần nhất có `channel_values[channel]` được điền. Bị lược bỏ khi quá trình duyệt chạm tới gốc mà không tìm thấy giá trị đã lưu; bên tiêu thụ coi sự vắng mặt là "bắt đầu rỗng". |
+
+Thao tác đọc là sao chép khi đọc (copy-on-read): `writes` trả về dưới dạng một danh sách mới, trong khi `seed` được chia sẻ theo tham chiếu và không bao giờ bị biến đổi tại chỗ.
+
+## Tính bất biến: tại sao không cần làm mất hiệu lực (invalidation)
+
+Lịch sử delta của một checkpoint là một hàm thuần túy của chuỗi tổ tiên đã đóng (sealed) của nó — hợp đồng của LangGraph loại trừ các pending writes của chính đích, các liên kết cha được cố định khi tạo, và các writes của một tổ tiên được đóng lại ngay khi con của nó tồn tại. Do đó, các mục nhập được đánh khóa theo thread, namespace, checkpoint id và channel là bất biến.
+
+| Thuộc tính | Hệ quả |
+| --- | --- |
+| Khóa chỉ chứa các thành phần bất biến | Một mục nhập không bao giờ thay đổi sau khi ghi, nên không có đường dẫn làm mất hiệu lực, không có trường phiên bản và không cần điều phối |
+| Tổ tiên được đóng khi con của nó tồn tại | Một backend dùng chung (redis) luôn nhất quán giữa các tiến trình mà không cần bắt tay (handshake) |
+| Bộ nhớ đệm không bao giờ cache kết quả phân giải "latest checkpoint" | Đích được phân giải một lần qua saver bên trong trước khi tạo khóa; chỉ các checkpoint id đã phân giải và bất biến mới được đánh khóa |
+| Xóa thread và cắt tỉa là các sự kiện vòng đời, không phải làm mất hiệu lực | Chúng xóa sạch các mục nhập vì các checkpoint nguồn đã mất, không phải vì mục nhập bị cũ |
+
+Đó là lý do toàn bộ chính sách chỉ phục vụ hiệu năng và an toàn khi khác nhau giữa các worker.
+
+## Khóa và namespace
+
+`make_history_key(key_prefix, thread_id, checkpoint_ns, checkpoint_id, channel)` tạo ra:
+
+```
+{key_prefix}:{thread_id}:{sha256(checkpoint_ns \x00 checkpoint_id \x00 channel)[:24]}
+```
+
+| Thực tế | Chi tiết |
+| --- | --- |
+| `thread_id` được để ở dạng đọc được | Vận hành có thể nhận diện các khóa của một thread mà không cần tính lại mã băm |
+| Các thành phần còn lại được băm với dấu phân cách NUL | Một namespace chứa `:` không thể tạo ra khóa mơ hồ |
+| Gốc xóa sạch thread | `{key_prefix}:{thread_id}:` — khớp tiền tố, không bao giờ làm mất hiệu lực từng khóa |
+| Tiền tố mặc định | `ckpt-hist:v{CACHE_FORMAT_VERSION}:{hash12(database identity)}`, với `CACHE_FORMAT_VERSION = 2` |
+| `database.checkpoint_cache.key_prefix` | Thay thế toàn bộ tiền tố suy xuất |
+| Định danh cơ sở dữ liệu | Không chứa thông tin xác thực: postgres `host:port/database:schema`, đường dẫn sqlite, hoặc `memory`. Việc xoay vòng thông tin xác thực không làm thay đổi namespace, nên việc xoay vòng thông tin xác thực không thể làm khởi động lạnh bộ nhớ đệm và để lại khóa mồ côi cho đến khi hết TTL. Hai bản triển khai dùng chung một redis mặc định nhận được các tiền tố khác nhau. |
+
+### Nâng cấp bộ nhớ đệm lịch sử Redis từ v1 lên v2
+
+Với tiền tố mặc định, các worker đã nâng cấp sẽ dựng lại lịch sử ở v2. Thao tác xóa thread và cắt tỉa cũng xóa sạch các mục v1 của thread đó cho cùng cơ sở dữ liệu, ngay cả khi `ttl_seconds: 0` vô hiệu hóa thời hạn.
+
+Nếu bạn đặt `database.checkpoint_cache.key_prefix`, hãy dừng tất cả các worker dùng tiền tố đó và xóa các khóa lịch sử checkpoint Redis của nó trước khi khởi động các worker đã nâng cấp. Tiền tố tùy chỉnh giữ nguyên qua các phiên bản, nên nó vẫn có thể trả về lịch sử theo thứ tự ghi cũ cho đến khi bạn xóa nó. Trên một instance Redis dùng chung, chỉ xóa các khóa lịch sử checkpoint của bản triển khai này.
+
+## Tổ hợp thay vì duyệt
+
+Các lần chạy thực tế tạo ra nhiều checkpoint cho mỗi super-step và chỉ một số trong chúng từng được tái tạo làm đích, nên cha trực tiếp của một đích thường là một checkpoint trung gian chưa được làm ấm. Do đó, việc tổ hợp chỉ sâu một cấp đã đo được kết quả bằng không lượt trúng cache trên một lần chạy sqlite 500 bước. Thay vào đó, lớp bọc thực hiện tổ hợp đệ quy:
+
+| Bước | Hành vi |
+| --- | --- |
+| Trượt (miss) trên kênh được yêu cầu | Tổ hợp từ tổ tiên ấm gần nhất, đệ quy từng cấp cho mỗi checkpoint trung gian |
+| Ngân sách độ sâu | `_COMPOSE_MAX_DEPTH = 8` |
+| Trạng thái ổn định | Mỗi cấp được tổ hợp đều được đưa vào cache, nên ranh giới ấm bám theo lần chạy và chạm vào một tổ tiên đã ấm trong khoảng hai cấp |
+| Cha là snapshot | Cha đã giữ sẵn giá trị kênh, nên mục nhập được dựng từ các writes của cha cộng với seed của nó mà không cần tra cứu lịch sử của cha |
+| Chuỗi lạnh ở độ sâu 0 | Ủy quyền chính xác **một** lần duyệt đường dẫn nhanh bên trong (hai câu lệnh SQL) cho cấp đó thay vì bò từng tuple tổ tiên. Các tổ tiên bên dưới nó vẫn lạnh và được phân giải sau từ cấp ấm gần nhất. |
+| Gốc hoặc thiếu cha | `{"writes": []}` |
+| Thiếu kênh trên mọi đường đi | `{"writes": []}` |
+| Bộ nhớ đệm bị tắt | Đi thẳng qua saver thô — tổ hợp trên các mục luôn trượt sẽ tốn nhiều công sức hơn việc duyệt |
+
+Đường dẫn đồng bộ phản chiếu phép đệ quy này và chia sẻ cùng bộ nhớ đệm và ngân sách độ sâu. Phép tổ hợp lạnh không bao giờ gọi phương thức history của saver bên trong: nó hoặc đệ quy hoặc tự duyệt, nên lần duyệt dự phòng là nơi duy nhất saver thô được tham vấn.
+
+## Cấu hình
+
+Bộ nhớ đệm được dựng **cùng với checkpointer, một lần cho mỗi tiến trình**. `langgraph_runtime()` khởi tạo
+checkpointer từ ảnh chụp nhanh `AppConfig` lúc khởi động (`backend/app/gateway/deps.py:463`), và delta saver được bọc trong
+`CachedHistorySaver` quanh bất cứ thứ gì `make_checkpoint_cache()` trả về tại thời điểm đó
+(`backend/packages/harness/deerflow/runtime/checkpointer/async_provider.py:250-254`). Không có gì đọc lại mục này lúc chạy, nên mọi trường dưới đây đều giữ nguyên giá trị khởi động trong suốt vòng đời của tiến trình.
+
+| Khóa | Kiểu | Mặc định | Phạm vi | Khởi động lại để đổi | Ghi chú |
+| --- | --- | --- | --- | --- | --- |
+| `database.checkpoint_cache.type` | `memory` \| `redis` | `memory` | — | Có | `memory` là LRU cục bộ theo tiến trình; `redis` là bộ nhớ đệm dùng chung cho triển khai đa worker, chỉ đường dẫn async/Gateway |
+| `database.checkpoint_cache.max_entries` | `int` | `128` | `ge=0` | Có | Dung lượng LRU của backend bộ nhớ; `0` vô hiệu hóa bộ nhớ đệm |
+| `database.checkpoint_cache.redis_url` | `str` hoặc null | `null` | Bất kỳ URL redis nào | Có | Dự phòng về `DEER_FLOW_CHECKPOINT_CACHE_REDIS_URL`, rồi `REDIS_URL`, rồi `redis://localhost:6379/0` |
+| `database.checkpoint_cache.ttl_seconds` | `int` | `86400` | `ge=0` | Có | TTL mục nhập Redis, lưới an toàn chống rò rỉ hơn là cơ chế đúng đắn; `0` vô hiệu hóa hết hạn |
+| `database.checkpoint_cache.key_prefix` | `str` | `""` | Bất kỳ chuỗi nào | Có | Rỗng nghĩa là dùng mã băm suy xuất từ định danh cơ sở dữ liệu |
+
+<Callout type="warning">
+  "Không đóng băng" không có nghĩa là "có thể hot-reload". Các thiết lập này **không bị đóng băng** cho tính đúng đắn: chúng
+  không thể làm hỏng thread, kết quả giống hệt khi tắt bộ nhớ đệm, và các tiến trình dùng chung một
+  cơ sở dữ liệu checkpoint có thể chạy an toàn các giá trị khác nhau. Nhưng một tiến trình đang chạy không bao giờ nhận chỉnh sửa mới —
+  backend, dung lượng, kết nối Redis, tiền tố và TTL đều giữ nguyên giá trị lúc khởi động — nên việc thay đổi
+  bất kỳ trường nào trong số chúng đều cần khởi động lại Gateway. Đường dẫn embedded và TUI hành xử tương tự:
+  singleton checkpointer của chúng được tạo một lần và tái sử dụng suốt vòng đời tiến trình. Chỉ
+  [`database.checkpoint_graph_cache.accessor_graph_max`](#bo-nho-dem-accessor-graph-da-bien-dich) được đọc lại
+  lúc chạy.
+</Callout>
+
+```yaml
+database:
+  checkpoint_channel_mode: delta
+  checkpoint_cache:
+    type: memory            # memory | redis (redis chỉ dành cho Gateway/async)
+    max_entries: 128        # 0 vô hiệu hóa bộ nhớ đệm
+    redis_url: null         # hoặc DEER_FLOW_CHECKPOINT_CACHE_REDIS_URL / REDIS_URL
+    ttl_seconds: 86400      # lưới an toàn chống rò rỉ redis; bản thân việc xóa sạch là tức thì
+    key_prefix: ""          # mặc định: mã băm của định danh cơ sở dữ liệu
+```
+
+Chỉ URL redis có dự phòng biến môi trường; không có gì khác ở đây được đọc từ môi trường, và nội suy `$VAR` bên trong giá trị cấu hình được xử lý tập trung trước khi mục này được phân tích cú pháp.
+
+`max_entries: 0` vô hiệu hóa bộ nhớ đệm đồng nhất cho cả hai loại: factory trả về một backend bộ nhớ bị tắt (`enabled` là `max_entries > 0`), nên lớp bọc không bao giờ cần kiểm tra None. Một bộ nhớ đệm không mục nhập phải hành xử chính xác như saver thô bên trong — cùng digest, `hits == 0` — và sự tương đương đó được ghim bởi bài kiểm tra. Backend bộ nhớ từ chối số âm với `max_entries must be >= 0`. Việc loại bỏ là LRU nghiêm ngặt: cả lần trúng và lần ghi đều làm mới độ gần đây và các mục cũ nhất bị loại bỏ khi vượt dung lượng, với bộ đếm tích lũy `evictions`. Một bộ nhớ đệm một mục nhập bị thay liên tục (thrash) trên mỗi lần đọc nhưng vẫn đúng.
+
+Client redis được import lười; nếu thiếu optional extra, việc khởi tạo backend redis sẽ ném ra `redis is required for the redis checkpoint cache backend. Install it with: uv sync --extra redis`. Một `type` không được nhận diện sẽ ném ra `Unknown checkpoint cache type: {config.type!r}`.
+
+## Xóa sạch và vòng đời
+
+| Thao tác | Hành động của bộ nhớ đệm |
+| --- | --- |
+| `delete_thread` / `adelete_thread` | Xóa sạch các mục nhập của thread đó theo khớp tiền tố khóa, sau khi xóa nguồn |
+| `prune` / `aprune` | Xóa sạch các mục nhập của các thread bị viết lại: một chuỗi đã cắt tỉa không được giữ lại các lịch sử cached trước khi cắt tỉa hoặc tham chiếu đến một tổ tiên đã bị xóa |
+| `delete_for_runs` / `adelete_for_runs` | **Không xóa sạch.** Các thao tác xóa theo phạm vi run không thể ánh xạ ngược về thread mà không cần thêm truy vấn, nên các mục nhập giữ nguyên tại chỗ: chúng vẫn đúng (lập luận đóng chuỗi là theo từng chuỗi) và phần dư lưu lại được giới hạn bởi LRU/TTL. Hiện không có bên gọi nào trong mã nguồn. |
+| `copy_thread` / `acopy_thread` | Ủy quyền; không xóa sạch |
+
+Lý do là vòng đời dữ liệu: việc xóa bỏ nguồn chân lý không được để lại payload lịch sử dư thừa trong bộ nhớ đệm. Nó không bao giờ là yêu cầu về tính đúng đắn.
+
+## Hành vi khi Redis gặp lỗi
+
+Mọi lỗi redis chỉ ảnh hưởng đến hiệu năng. Nguồn chân lý đã được cập nhật vào thời điểm bộ nhớ đệm được chạm tới, nên một sự cố chỉ làm mất lượt trúng (hit), không bao giờ mất tính khả dụng:
+
+| Lỗi | Cảnh báo (nguyên văn) | Ảnh hưởng |
+| --- | --- | --- |
+| `mget` thất bại | `checkpoint history cache mget failed; treating as all-miss: %s` | Mọi khóa được yêu cầu đều tính là trượt; các lịch sử được tổ hợp lại |
+| Ghi thất bại | `checkpoint history cache write failed; skipping: %s` | Bỏ qua việc ghi; lần đọc tiếp theo chỉ đơn giản là tính lại |
+| Xóa sạch thread thất bại | `checkpoint history cache thread purge failed; cached entries may remain: %s` | Thao tác xóa nguồn đã xảy ra. Các khóa dư chỉ hết hạn nếu chúng có TTL |
+
+TTL là lưới an toàn chống rò rỉ, không phải cơ chế đúng đắn, vì các mục nhập là bất biến và không có thao tác đọc nào phụ thuộc vào chúng. `ttl_seconds: 0` tắt hoàn toàn việc hết hạn, nên các khóa mồ côi khi đó chỉ dựa vào chính sách `maxmemory` của redis. Một lần xóa sạch thất bại là cách duy nhất khiến lịch sử của một thread đã xóa còn lưu lại; các khóa dư sẽ hết hạn theo TTL đã cấu hình, hoặc do người vận hành quản lý khi `ttl_seconds: 0`.
+
+## Thống kê
+
+`CachedHistorySaver.stats()` hợp nhất các bộ đếm của backend với các bộ đếm tổ hợp của chính lớp bọc. Đây là bề mặt thống kê duy nhất của bộ nhớ đệm: không có endpoint gateway hay health check nào báo cáo trạng thái bộ nhớ đệm.
+
+| Bộ đếm | Nguồn | Ý nghĩa |
+| --- | --- | --- |
+| `hits` / `misses` | Backend | Các lượt tra cứu theo khóa |
+| `evictions` / `entries` | Chỉ backend memory | Số lần loại bỏ LRU và số mục hiện tại. Redis báo cáo `0` cho cả hai — nó không giữ LRU hoặc kích thước cục bộ, và chính sách `maxmemory` của chính nó là giới hạn |
+| `compose_hits` | Lớp bọc | Số cấp được tổ hợp từ một giá trị cha đã lưu hoặc từ một lịch sử được cache |
+| `full_walks` | Lớp bọc | Các lần dự phòng lạnh đã ủy quyền một lần duyệt delta bên trong |
+
+Một tiến trình ở trạng thái ổn định sẽ cho thấy `compose_hits` tăng trong khi `full_walks` giữ ở mức thấp; `full_walks` cao liên tục nghĩa là phép tổ hợp liên tục gặp chuỗi lạnh, và `hits` kẹt ở `0` trên một tiến trình ấm nghĩa là các lượt tra cứu không bao giờ chạm tới các mục nhập — thường do bộ nhớ đệm bị tắt hoặc namespace không khớp với tiền tố của các mục nhập, vì tiền tố được suy xuất từ định danh cơ sở dữ liệu. Xem [Khắc phục sự cố](/docs/harness/checkpoints/troubleshooting).
+
+## Bộ nhớ đệm accessor-graph đã biên dịch
+
+Các lần đọc delta phải đi qua accessor trạng thái thread, nơi graph đã biên dịch của nó được cache theo assistant, chế độ kênh, tần suất snapshot và cấu hình ứng dụng. Bộ nhớ đệm đó có giới hạn kích thước riêng:
+
+| Khóa | Kiểu | Mặc định | Phạm vi | Khởi động lại |
+| --- | --- | --- | --- | --- |
+| `database.checkpoint_graph_cache.accessor_graph_max` | `int` | `64` | `ge=1` | Không bắt buộc — có thể hot-reload |
+
+| Thực tế | Hệ quả |
+| --- | --- |
+| Giới hạn lớn hơn hay nhỏ hơn chỉ thay đổi thời điểm bộ nhớ đệm loại bỏ, không bao giờ thay đổi ngữ nghĩa graph | Giá trị được đọc lại ở mỗi lần kiểm tra loại bỏ, nên hot reload có hiệu lực mà không cần khởi động lại |
+| Khi chạm giới hạn, toàn bộ bộ nhớ đệm bị xóa (không có LRU ở đây) | Giới hạn kiểm soát số lượng assistant và tần suất phân biệt, không phải độ gần đây |
+| Một lần tải lại cấu hình dựng lại đối tượng `AppConfig`, và các mục đã cache xác thực lại định danh factory và cấu hình | Một lần hot reload không bao giờ phục vụ graph được biên dịch dưới cấu hình cũ |
+| Các giá trị không dùng được (không phải int, boolean, dưới 1) rơi về mặc định trong mã `64` | Một cấu hình stub hoặc từng phần không thể làm hỏng việc cache accessor |
+
+Giới hạn này áp dụng ở cả hai chế độ và không liên quan đến bộ nhớ đệm lịch sử, vốn chỉ bọc các delta saver. Nó không phơi bày bộ đếm nào; nó chỉ bị giới hạn bởi kích thước.
+
+## Đo lường bộ nhớ đệm
+
+`cache_effect_ms` (p50 trạng thái lạnh trừ ấm) là chỉ số quyết định cho các mặc định accessor-cache trong sản xuất, và nó xuất phát từ benchmark checkpoint sản xuất, vốn cũng báo cáo `state_cold_ms`, `state_warm_p50_ms`, `state_warm_p95_ms`, `db_bytes` và thời gian đọc lịch sử theo từng giới hạn. Benchmark kênh báo cáo `warm_read_ms`, `cold_read_ms` và `reducer_replay_ms` với các tỷ lệ `delta/full`. Các ngưỡng thời gian không phải là cổng CI. Xem [Vận hành Checkpoint](/docs/harness/checkpoints/operations).
+
+## Liên quan
+
+- [Tần suất Snapshot](/docs/harness/checkpoints/cadence) — quá trình duyệt mà bộ nhớ đệm này ghi nhớ.
+- [Chế độ kênh](/docs/harness/checkpoints/modes) — accessor và dấu hiệu chế độ.
+- [Khả năng quan sát](/docs/harness/checkpoints/observability) — nơi các bộ đếm này xuất hiện.
+- [Khắc phục sự cố](/docs/harness/checkpoints/troubleshooting) — lỗi redis trên đường dẫn embedded và bộ nhớ đệm không trúng lượt nào.
+- [Tài liệu tham khảo](/docs/harness/checkpoints/reference) — bảng khóa cấu hình đầy đủ.

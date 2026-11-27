@@ -1,0 +1,111 @@
+---
+title: Tạo Harness đầu tiên
+description: Hướng dẫn này chỉ cho bạn cách sử dụng DeerFlow Harness bằng mã nguồn — import và dùng trực tiếp DeerFlow trong mã Python thay vì thông qua giao diện web.
+---
+
+import { Callout, Steps } from "nextra/components";
+
+# Tạo Harness đầu tiên
+
+Hướng dẫn này chỉ cho bạn cách sử dụng DeerFlow Harness bằng mã nguồn — import và dùng trực tiếp DeerFlow trong mã Python thay vì thông qua giao diện web.
+
+## Điều kiện tiên quyết
+
+- Python 3.12+
+- Đã cài đặt `uv`
+- Đã clone repository DeerFlow
+
+## Cài đặt
+
+```bash
+cd deer-flow/backend
+uv sync
+```
+
+## Tạo cấu hình
+
+Tạo một tệp `config.yaml` tối thiểu:
+
+```yaml
+config_version: 6
+
+models:
+  - name: gpt-4o
+    use: langchain_openai:ChatOpenAI
+    model: gpt-4o
+    api_key: $OPENAI_API_KEY
+
+sandbox:
+  use: deerflow.sandbox.local:LocalSandboxProvider
+
+tools:
+  - name: web_search
+    group: web
+    use: deerflow.community.ddg_search.tools:web_search_tool
+  - name: read_file
+    group: file:read
+    use: deerflow.sandbox.tools:read_file_tool
+  - name: write_file
+    group: file:write
+    use: deerflow.sandbox.tools:write_file_tool
+```
+
+## Viết mã nguồn
+
+<Steps>
+
+### Tạo tệp Python
+
+Tạo `my_agent.py` trong thư mục `backend/`:
+
+```python
+import os
+from deerflow.client import DeerFlowClient
+
+os.environ["OPENAI_API_KEY"] = "sk-..."
+
+# Client tự động nạp config.yaml. Để chọn một tệp cụ thể,
+# hãy đặt DEER_FLOW_CONFIG_PATH trước khi khởi tạo client.
+client = DeerFlowClient()
+
+for event in client.stream(
+    message="Write a Python fibonacci function with a docstring",
+    thread_id="my-first-thread",
+    model_name="gpt-4o",
+):
+    print(event)
+```
+
+### Chạy thử
+
+```bash
+cd backend
+uv run python my_agent.py
+```
+
+</Steps>
+
+## Cấu trúc các sự kiện trả về
+
+`stream()` trả về các dataclass `StreamEvent`, không phải dict. Đọc chúng thông qua
+`event.type` và `event.data`. Có chính xác bốn loại —
+`"values"`, `"messages-tuple"`, `"custom"` và `"end"`:
+
+```python
+StreamEvent(type="messages-tuple", data={"type": "ai", "content": "def fibonacci...", "id": "m1"})
+StreamEvent(type="values",         data={"title": "Python Fibonacci Function", "messages": [...], "artifacts": [...], "summary_text": None})
+StreamEvent(type="end",            data={"usage": {"input_tokens": 1180, "output_tokens": 412, "total_tokens": 1592}})
+```
+
+```python
+for event in client.stream(message="...", thread_id="my-first-thread"):
+    if event.type == "messages-tuple":
+        print(event.data.get("content", ""), end="")
+    elif event.type == "end":
+        print("\ndone:", event.data.get("usage"))
+```
+
+## Bước tiếp theo
+
+- [Sử dụng Tools và Skills](/docs/tutorials/use-tools-and-skills)
+- [Bắt đầu nhanh với Harness](/docs/harness/quick-start)

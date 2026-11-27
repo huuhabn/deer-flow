@@ -1,0 +1,282 @@
+---
+title: Bắt đầu nhanh
+description: Xây dựng, kiểm thử, cài đặt và gỡ bỏ một extension hoạt động hoàn chỉnh trong mười lăm phút. Ví dụ này ghi log thời gian thực thi của mỗi lệnh gọi tool, cho cả Lead Agent và mọi subagent.
+---
+
+import { Callout, Steps } from "nextra/components";
+
+# Bắt đầu nhanh
+
+Chương này hướng dẫn từng bước tạo một extension hoàn chỉnh tên là `hello`. Nó đóng góp một middleware đo thời gian mỗi lệnh gọi tool và ghi log cảnh báo khi một lệnh gọi chậm hơn ngưỡng đã cấu hình. Khi kết thúc, bạn sẽ đóng gói được nó, chạy unit test mà không cần DeerFlow, cài đặt vào bản checkout và thấy nó hoạt động.
+
+## Bắt đầu từ một ví dụ có sẵn
+
+Để tùy chỉnh từ mã đang chạy, hãy bắt đầu với `examples/deerflow-extension-example` cho các backend hook hoặc `examples/deerflow-extension-bookmarks` cho tính năng trình duyệt có backend action và model tool. [Hướng dẫn ví dụ](https://github.com/bytedance/deer-flow/blob/main/examples/README.md) liên kết tới các bài kiểm thử và bước cài đặt của chúng. Sau khi chuẩn bị môi trường backend, chạy kiểm tra đóng gói từ thư mục gốc của checkout:
+
+```bash
+uv run --project backend --no-sync python scripts/check_extension.py /absolute/path/to/your-extension
+```
+
+Lệnh này build và kiểm tra một wheel tạm thời mà không import extension hay thay đổi cấu hình triển khai. Tiếp tục với các bài kiểm thử của ví dụ và xác minh tính năng đã cài đặt. Để xây dựng một middleware tối giản từ đầu, hãy làm theo hướng dẫn bên dưới.
+
+## Điều kiện tiên quyết
+
+- Một bản checkout DeerFlow chạy được với `make dev`. Xem [Bắt đầu nhanh](/docs/application/quick-start).
+- Python 3.12 trở lên và [uv](https://docs.astral.sh/uv/) 0.8.0 trở lên. Trình quản lý extension từ chối phiên bản uv cũ hơn.
+- Quyền truy cập shell vào máy chạy Gateway. Cài đặt extension là thao tác của người vận hành, không phải thứ giao diện web thực hiện.
+
+<Steps>
+
+### Tạo gói Python
+
+Extension là một gói Python bình thường. Tạo nó **bên ngoài** bản checkout DeerFlow, ví dụ trong `~/src/deerflow-extension-hello`:
+
+```text
+deerflow-extension-hello/
+├── pyproject.toml
+├── deerflow_extension_hello/
+│   └── __init__.py
+└── tests/
+    └── test_hello.py
+```
+
+`pyproject.toml` khai báo dải phiên bản contract, mọi framework mà mã import, và đúng một entry point trong nhóm `deerflow.extensions`:
+
+```toml filename="pyproject.toml"
+[project]
+name = "deerflow-extension-hello"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "deerflow-extension-api>=0.2,<0.3",
+    "langchain>=1.3,<2",
+]
+
+[project.entry-points."deerflow.extensions"]
+hello = "deerflow_extension_hello:install"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["deerflow_extension_hello"]
+```
+
+Tên entry-point, `hello`, trở thành tên hiển thị cho người vận hành dùng với `enable`, `disable` và `remove`.
+
+<Callout type="warning">
+  `deerflow-extension-api` chủ đích không có dependency nào. Nếu mã của bạn
+  import LangChain, LangGraph hoặc FastAPI, hãy tự khai báo chúng, như
+  `langchain` được khai báo ở đây. Không bao giờ import `deerflow.*` hoặc
+  `app.*`: đó là phần nội bộ của host và không có cam kết tương thích.
+</Callout>
+
+### Viết install()
+
+```python filename="deerflow_extension_hello/__init__.py"
+"""Log how long each tool call takes, as the model sees it."""
+
+from __future__ import annotations
+
+import logging
+import time
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+from deerflow_extension_api import (
+    AgentBuildContext,
+    AgentScope,
+    ExtensionData,
+    ExtensionRegistry,
+    MiddlewarePlacement,
+    Placement,
+    extension,
+)
+from langchain.agents.middleware import AgentMiddleware
+
+logger = logging.getLogger(__name__)
+
+
+class ToolTimer(AgentMiddleware):
+    def __init__(self, slow_ms: float) -> None:
+        super().__init__()
+        self.slow_ms = slow_ms
+
+    def _report(self, request: Any, started: float) -> None:
+        elapsed_ms = (time.perf_counter() - started) * 1000
+        level = logging.WARNING if elapsed_ms >= self.slow_ms else logging.INFO
+        logger.log(level, "tool %s took %.1f ms", request.tool_call.get("name"), elapsed_ms)
+
+    def wrap_tool_call(self, request, handler):
+        started = time.perf_counter()
+        try:
+            return handler(request)
+        finally:
+            self._report(request, started)
+
+    async def awrap_tool_call(self, request, handler):
+        started = time.perf_counter()
+        try:
+            return await handler(request)
+        finally:
+            self._report(request, started)
+
+
+class ToolTimerContributor:
+    def __init__(self, slow_ms: float) -> None:
+        self.slow_ms = slow_ms
+
+    def contribute_middlewares(
+        self,
+        app_store: ExtensionData,
+        ctx: AgentBuildContext,
+    ) -> Sequence[MiddlewarePlacement]:
+        return (MiddlewarePlacement(ToolTimer(self.slow_ms), Placement.TOOL_VISIBLE, AgentScope.BOTH),)
+
+
+@extension(api="0.2.0", name="hello")
+def install(registry: ExtensionRegistry, config: Mapping[str, Any]) -> None:
+    registry.middlewares(ToolTimerContributor(float(config.get("slow_ms", 1000))))
+```
+
+Ba điểm cần lưu ý:
+
+- `install()` chỉ **đăng ký**. Nó chạy một lần khi Gateway khởi động, trước khi bất kỳ agent nào tồn tại. Host gọi `contribute_middlewares()` sau đó, mỗi khi lắp ráp một agent.
+- `Placement.TOOL_VISIBLE` yêu cầu đầu ngoài cùng của chuỗi tool, nên thời gian đo bao gồm cả cắt ngắn đầu ra và bọc lỗi: tức là những gì mô hình thực sự phải chờ. `AgentScope.BOTH` cài middleware vào Lead Agent và vào mọi subagent. Cả hai được giải thích trong [Đóng góp Middleware](/docs/harness/extensions/middleware).
+- Middleware triển khai cả `wrap_tool_call` và `awrap_tool_call`. Nếu bạn chỉ triển khai một phía, nhánh thực thi còn lại sẽ đi qua mà không quan sát được gì.
+
+### Kiểm thử không cần DeerFlow
+
+Contract chỉ là Python thuần, nên một registry giả lập là đủ để kiểm thử việc đăng ký, và middleware có thể được gọi trực tiếp:
+
+```python filename="tests/test_hello.py"
+import asyncio
+import logging
+from types import SimpleNamespace
+
+from deerflow_extension_api import AgentBuildContext, AgentScope, ExtensionData, Placement
+
+from deerflow_extension_hello import ToolTimer, install
+
+
+class RecordingRegistry:
+    def __init__(self):
+        self.contributors = []
+
+    def middlewares(self, contributor):
+        self.contributors.append(contributor)
+
+
+def test_install_registers_one_tool_visible_middleware():
+    registry = RecordingRegistry()
+    install(registry, {"slow_ms": 50})
+
+    (contributor,) = registry.contributors
+    ctx = AgentBuildContext(scope=AgentScope.LEAD)
+    (placement,) = contributor.contribute_middlewares(ExtensionData("app"), ctx)
+    assert placement.placement is Placement.TOOL_VISIBLE
+    assert placement.middleware.slow_ms == 50
+
+
+def test_slow_tool_calls_log_a_warning(caplog):
+    timer = ToolTimer(slow_ms=0)
+    request = SimpleNamespace(tool_call={"name": "web_search"})
+
+    async def handler(req):
+        return "result"
+
+    with caplog.at_level(logging.INFO):
+        assert asyncio.run(timer.awrap_tool_call(request, handler)) == "result"
+    assert "tool web_search took" in caplog.text
+    assert caplog.records[-1].levelno == logging.WARNING
+```
+
+Gói contract hiện được lấy từ bản checkout DeerFlow, vì vậy hãy cài đặt nó từ đó ở chế độ editable:
+
+```bash
+cd ~/src/deerflow-extension-hello
+uv venv --python 3.12
+uv pip install -e /path/to/deer-flow/backend/packages/extension-api -e . pytest
+uv run --no-project pytest -q
+```
+
+### Cài đặt vào DeerFlow
+
+Từ thư mục gốc của bản checkout DeerFlow, truyền đường dẫn thư mục gói dưới dạng đường dẫn **tuyệt đối**. Wrapper Make chạy trình quản lý từ `backend/`, nên đường dẫn tương đối sẽ phân giải sai thư mục:
+
+```bash
+make extension-install SOURCE="$HOME/src/deerflow-extension-hello"
+```
+
+Trình quản lý cảnh báo rằng extension sẽ thực thi với đặc quyền Gateway và hỏi `Install this trusted source? [y/N]`. Sau khi bạn xác nhận, nó sẽ:
+
+1. sao chép một snapshot của thư mục vào `backend/extensions/sources/deerflow-extension-hello/`. Các chỉnh sửa sau đó trên bản làm việc của bạn sẽ không được áp dụng cho đến khi bạn chạy `make extension-upgrade`;
+2. thêm snapshot vào nhóm phụ thuộc `extensions` trong `backend/pyproject.toml` và cập nhật `backend/uv.lock`;
+3. đồng bộ môi trường đã khóa (locked environment);
+4. nối một bản ghi `plugins:` đang bật vào `config.yaml`.
+
+Sau đó nó in ra `Installed and enabled hello (deerflow-extension-hello). Restart DeerFlow to load it.` Kiểm tra bản ghi:
+
+```bash
+make extension-list
+```
+
+```text
+NAME	STATE	PACKAGE	ENTRY POINT
+hello	enabled	deerflow-extension-hello	deerflow_extension_hello:install
+```
+
+### Cấu hình và khởi động lại
+
+Trình quản lý ghi một cấu hình riêng rỗng `config: {}`. Để hạ ngưỡng cảnh báo lệnh gọi chậm, hãy sửa bản ghi trong `config.yaml`. Trình quản lý giữ nguyên khối này qua các lần bật, tắt và nâng cấp:
+
+```yaml filename="config.yaml"
+plugins:
+  - name: hello
+    package: deerflow-extension-hello
+    use: deerflow_extension_hello:install
+    enabled: true
+    required: false
+    config:
+      slow_ms: 200
+```
+
+Extension chỉ nạp trong lúc Gateway khởi động, vì vậy hãy khởi động lại nó:
+
+```bash
+make dev
+```
+
+Log của Gateway xác nhận việc nạp:
+
+```text
+Extensions loaded: 1/1 (deerflow_extension_hello:install)
+```
+
+Nếu không thể import entry point, không tương thích, hoặc `install()` ném ngoại lệ, bộ đếm sẽ ghi `0/1` và một dòng lỗi bắt đầu bằng `Extension deerflow_extension_hello:install:` giải thích lý do. Gateway vẫn khởi động vì bản ghi có `required: false`.
+
+### Xem nó chạy
+
+Gửi một tin nhắn khiến agent sử dụng tool, chẳng hạn tìm kiếm web. Log của Gateway hiển thị một dòng cho mỗi lệnh gọi tool, từ Lead Agent và từ mọi subagent mà nó ủy quyền. Tiền tố chính xác phụ thuộc vào định dạng log của bạn:
+
+```text
+WARNING deerflow_extension_hello: tool web_search took 1432.7 ms
+```
+
+### Tắt hoặc gỡ bỏ
+
+```bash
+make extension-disable NAME=hello   # giữ lại gói và cấu hình, ngừng nạp nó
+make extension-enable NAME=hello
+make extension-remove NAME=hello    # gỡ cài đặt, xóa bản ghi và snapshot
+```
+
+Mọi lệnh chỉ có hiệu lực sau lần khởi động lại tiếp theo. Nếu bạn triển khai bằng Docker, hãy build lại image Gateway sau khi thay đổi tập extension đã cài đặt; container production đã build sẵn không bao giờ cài đặt extension lúc khởi động.
+
+</Steps>
+
+## Các bước tiếp theo
+
+- [Đóng góp Middleware](/docs/harness/extensions/middleware): năm placement, phạm vi và thứ tự, cùng những gì một extension middleware được phép và không được phép thay đổi.
+- [Ví dụ đi kèm](https://github.com/bytedance/deer-flow/tree/main/examples/deerflow-extension-example) kết hợp middleware với trạng thái vòng đời tác vụ, system-model observer, dịch vụ và HTTP route.

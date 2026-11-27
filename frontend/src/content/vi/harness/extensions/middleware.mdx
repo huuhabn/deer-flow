@@ -1,0 +1,170 @@
+---
+title: Đóng góp Middleware
+description: Cách một extension đóng góp AgentMiddleware vào chuỗi của Lead Agent và subagent. Bao gồm năm placement ngữ nghĩa và vị trí rơi của từng cái, phạm vi và thứ tự, những gì middleware đóng góp được phép và không được phép thay đổi, cô lập lỗi và đọc trạng thái task.
+---
+
+import { Callout } from "nextra/components";
+
+# Đóng góp Middleware
+
+Một đóng góp middleware chèn `AgentMiddleware` của bạn vào chuỗi bọc quanh mọi lệnh gọi mô hình và lệnh gọi tool của một agent. Đây là loại đóng góp phù hợp khi bạn cần nhìn thấy **từng lệnh gọi**: đo độ trễ và hạch toán chi phí, nhật ký kiểm toán (audit trail), đo lường chính sách hoặc tracing. Để tìm hiểu tổng quan về bản thân chuỗi middleware, xem [Middlewares](/docs/harness/middlewares).
+
+## Contract
+
+Đăng ký một contributor trong `install()`. Host gọi lại nó mỗi khi lắp ráp một agent:
+
+```python
+from collections.abc import Sequence
+
+from deerflow_extension_api import (
+    AgentBuildContext,
+    AgentScope,
+    ExtensionData,
+    MiddlewarePlacement,
+    Placement,
+)
+
+
+class AuditContributor:
+    def contribute_middlewares(
+        self,
+        app_store: ExtensionData,
+        ctx: AgentBuildContext,
+    ) -> Sequence[MiddlewarePlacement]:
+        return (
+            MiddlewarePlacement(
+                AuditMiddleware(),
+                Placement.MODEL_LOGICAL,
+                scope=AgentScope.BOTH,
+                order=0,
+            ),
+        )
+
+
+def install(registry, config):
+    registry.middlewares(AuditContributor())
+```
+
+| Trường       | Kiểu              | Mặc định          | Ý nghĩa                                                         |
+| ------------ | ----------------- | ----------------- | --------------------------------------------------------------- |
+| `middleware` | `AgentMiddleware` | bắt buộc          | Thực thể cần chèn. Mọi kiểu khác đều bị từ chối                 |
+| `placement`  | `Placement`       | bắt buộc          | Cam kết ngữ nghĩa bạn cần. Xem [Vị trí đặt](#placements)        |
+| `scope`      | `AgentScope`      | `AgentScope.BOTH` | Chuỗi nào nhận nó. Xem [Phạm vi](#scope)                        |
+| `order`      | `int`             | `0`               | Tiêu chí phân thứ tự giữa các đóng góp tại cùng một điểm. Xem [Thứ tự](#ordering) |
+
+`contribute_middlewares()` nhận kho lưu trữ phạm vi app và một `AgentBuildContext`:
+
+| Trường       | Ý nghĩa                                                                             |
+| ------------ | ----------------------------------------------------------------------------------- |
+| `scope`      | `AgentScope.LEAD` hoặc `AgentScope.SUBAGENT`: chuỗi đang được xây dựng ngay lúc đó  |
+| `agent_name` | Tên custom agent hoặc subagent, nếu có                                              |
+| `model_name` | Tên mô hình đã phân giải                                                            |
+| `policy`     | Một `HostPolicySnapshot`: các giới hạn ngân sách token và, đối với Lead Agent, `max_subagents_per_run` |
+
+Contributor có thể trả về các middleware khác nhau, hoặc không trả về gì, tùy thuộc ngữ cảnh. Nó chạy trên mỗi lần lắp ráp agent, thường nghĩa là một lần mỗi run và một lần mỗi subagent được ủy quyền, vì vậy hãy giữ nó nhẹ nhàng.
+
+## Vị trí đặt (Placements)
+
+Một middleware chiếm một vị trí trong danh sách, nhưng vị trí đó chỉ có ý nghĩa trên các chuỗi hook mà middleware triển khai. "Ngoài cùng" trên trục mô hình là một chỗ khác với "ngoài cùng" trên trục tool. Do đó bạn không chọn chỉ số (index). Bạn khai báo một trục, một đầu và cam kết bạn cần, rồi host sẽ phân giải nó dựa trên stack hiện tại.
+
+| Placement        | Trục và đầu      | Cam kết                                                                                             | Mục đích tiêu biểu                           |
+| ---------------- | ---------------- | --------------------------------------------------------------------------------------------------- | -------------------------------------------- |
+| `MODEL_LOGICAL`  | Mô hình, đầu ngoài | Nằm ngoài lớp thử lại và xử lý lỗi. Kích hoạt **một lần cho mỗi quyết định mô hình logic**, dù bên dưới host thử lại bao nhiêu lần | Kiểm toán quyết định, đếm lượt             |
+| `MODEL_PHYSICAL` | Mô hình, đầu trong | Nằm trong mọi middleware biến đổi request. Kích hoạt **một lần cho mỗi lần gọi provider**; thử lại sẽ đi vào lại | Độ trễ provider, chi phí, request cuối cùng chính xác |
+| `TOOL_VISIBLE`   | Tool, đầu ngoài  | Nằm ngoài lớp cắt ngắn, làm sạch và bọc lỗi. Quan sát **những gì mô hình cuối cùng nhìn thấy**       | Độ trễ tool đầu-cuối, nội dung mô hình nhận được |
+| `TOOL_RAW`       | Tool, đầu trong  | Liền kề với callable tool thực tế. Quan sát **giá trị trả về thô** trước mọi xử lý                  | Ghi lại đầu ra tool chưa cắt ngắn            |
+| `STANDARD`       | Không            | Không yêu cầu vị trí. Thứ tự tương đối với các đóng góp `STANDARD` khác không được đảm bảo           | Các hook trạng thái `before_model` / `after_model` |
+
+### Vị trí rơi thực tế hiện nay
+
+Các cam kết trên là contract. Các điểm neo cụ thể dưới đây là cách host hiện tại đáp ứng chúng. Chúng có thể dịch chuyển khi stack tích hợp sẵn thay đổi, và một extension phụ thuộc vào chúng tức là đang phụ thuộc vào chi tiết cài đặt.
+
+| Placement        | Chuỗi Lead Agent                                                        | Chuỗi Subagent                                           |
+| ---------------- | ----------------------------------------------------------------------- | -------------------------------------------------------- |
+| `TOOL_VISIBLE`   | Ngoài cùng, trước `InputSanitizationMiddleware`                         | Tương tự                                                 |
+| `MODEL_LOGICAL`  | Ngay bên ngoài `LLMErrorHandlingMiddleware`                             | Tương tự                                                 |
+| `STANDARD`       | Hiện tại dùng cùng điểm neo với `MODEL_LOGICAL`                         | Tương tự                                                 |
+| `MODEL_PHYSICAL` | Bên trong `SafetyFinishReasonMiddleware`, bên ngoài `ClarificationMiddleware` | Bên trong `SystemMessageCoalescingMiddleware`, middleware cuối cùng |
+| `TOOL_RAW`       | Bên ngoài `ClarificationMiddleware`                                     | Trong cùng                                               |
+
+`ClarificationMiddleware` luôn nằm cuối trong chuỗi lead vì nó kết thúc vòng lặp tool cho `ask_clarification`. Nó không bao giờ biến đổi kết quả của một tool thực sự chạy, nên `MODEL_PHYSICAL` và `TOOL_RAW` vẫn giữ được cam kết dù nằm bên ngoài nó.
+
+Khi điểm neo chính của một placement vắng mặt trong một stack, host lùi về quy tắc tiếp theo và ghi log cảnh báo, vì một placement bị hạ cấp âm thầm sẽ làm thay đổi những gì extension quan sát được:
+
+```text
+Extension <use>: placement TOOL_RAW fell back to a secondary anchor (primary anchor middleware is absent from this stack); ...
+```
+
+<Callout type="info">
+  Chuỗi subagent không có `ClarificationMiddleware`, nên một đóng góp
+  `TOOL_RAW` có phạm vi `SUBAGENT` luôn đi vào nhánh dự phòng, tức đầu trong
+  cùng. Nhánh dự phòng đó vẫn đáp ứng cam kết của `TOOL_RAW`, nhưng cảnh báo
+  sẽ được ghi log trên mỗi lần build subagent.
+</Callout>
+
+## Phạm vi (Scope)
+
+`AgentScope` là một cờ: `LEAD`, `SUBAGENT`, hoặc `BOTH` (mặc định). Host xây dựng từng chuỗi riêng biệt và chỉ đưa một đóng góp vào khi phạm vi của nó giao với chuỗi đang được xây dựng. Để phân biệt theo chuỗi, hãy trả về hai placement với phạm vi khác nhau hoặc rẽ nhánh theo `ctx.scope`.
+
+Middleware được cấu hình qua `create_deerflow_agent(extra_middleware=...)` hoặc `DeerFlowClient(middlewares=...)` không chạm tới được subagent. Extension middleware với phạm vi `SUBAGENT` thì có.
+
+## Thứ tự (Ordering)
+
+Các đóng góp được sắp xếp theo `order`, rồi theo thứ tự đăng ký: extension được nạp theo thứ tự danh sách `plugins:`, và các đóng góp giữ thứ tự mà contributor của chúng trả về. Khi nhiều đóng góp phân giải về cùng một điểm, **`order` nhỏ hơn sẽ nằm ở ngoài hơn**. Chỉ dùng `order` để sắp xếp các đóng góp của chính bạn với nhau. Dựa vào nó để đối chiếu với extension khác sẽ tạo sự ràng buộc giữa hai gói.
+
+Sau khi chèn các đóng góp, host kiểm tra các bất biến thứ tự trên stack cuối cùng. Vi phạm là lỗi cứng duy nhất trong hệ thống này: việc xây dựng agent thất bại với lỗi nêu tên extension chịu trách nhiệm.
+
+## Middleware đóng góp có thể thay đổi gì
+
+Mọi đóng góp trong bản phát hành này đều mang tính **quan sát (observational)**. Host thực thi điều này trong wrapper bọc quanh middleware của bạn.
+
+- **`wrap_model_call` / `wrap_tool_call` và các dạng async của chúng.** Bạn có thể kiểm tra request và kết quả. Bạn phải gọi `handler` đúng một lần. Host luôn truyền request **gốc** xuống phía dưới, ngay cả khi bạn gọi `handler` với một request đã sửa đổi, và luôn trả về kết quả **thực** từ phía dưới, bất kể hook của bạn trả về gì. Bạn không thể viết lại prompt, phủ quyết lệnh gọi tool hay thay thế đầu ra tool từ một extension.
+- **`before_agent` / `before_model` / `after_model` / `after_agent` và các dạng async của chúng.** Chúng chạy như trong mọi `AgentMiddleware`, và một dict trả về được áp dụng làm bản cập nhật trạng thái. Nếu middleware khai báo `state_schema`, wrapper sẽ chuyển tiếp nó.
+
+Vì LangChain nối cả đường sync và đường async khi một trong hai phía của cặp wrap tồn tại, wrapper cung cấp một hàm pass-through cho phía bạn không viết. Hãy triển khai cả `wrap_tool_call` và `awrap_tool_call` (hoặc cả hai dạng model) nếu bạn cần quan sát cả hai đường. Các run Gateway bình thường là async.
+
+## Cô lập lỗi
+
+Host bọc mọi đóng góp trong một `IsolatedMiddleware`. Wrapper theo dõi handler phía dưới sao cho việc phục hồi từ lỗi của bạn không bao giờ tạo thêm yêu cầu mô hình hay tác dụng phụ của tool:
+
+| Điều gì xảy ra sai                               | Host làm gì                                                                      |
+| ------------------------------------------------ | -------------------------------------------------------------------------------- |
+| Hook wrap của bạn ném lỗi trước khi gọi `handler` | Ghi chẩn đoán vào log, rồi gọi `handler` một lần với request gốc                |
+| Hook wrap của bạn không bao giờ gọi `handler`    | Ghi chẩn đoán vào log, rồi tự gọi `handler`                                      |
+| Hook wrap của bạn ném lỗi sau khi `handler` trả về | Ghi chẩn đoán vào log và trả về kết quả thực                                   |
+| Hook wrap của bạn gọi `handler` lần thứ hai      | Lần gọi thứ hai ném `RuntimeError` trong hook của bạn; host trả về kết quả đầu tiên |
+| Bản thân `handler` ném lỗi                       | Lỗi lan truyền nguyên trạng; chính sách lỗi của chính host sẽ xử lý              |
+| Một lifecycle hook ném lỗi                       | Ghi chẩn đoán vào log và không áp dụng cập nhật trạng thái                       |
+| `contribute_middlewares()` ném lỗi               | Ghi chẩn đoán vào log; contributor này không thêm gì vào agent này               |
+| Một mục trả về không phải `MiddlewarePlacement` hợp lệ | Ghi chẩn đoán vào log và bỏ qua mục đó                                    |
+
+Ngắt của LangGraph (`GraphBubbleUp`) luôn lan truyền. Chẩn đoán được ghi vào log của Gateway dưới dạng `Extension <use>: <Class>.<hook> failed and was skipped: <error>`.
+
+## Đọc trạng thái task
+
+Các thực thể middleware có thể được dùng chung bởi nhiều run đồng thời, nên đừng giữ trạng thái theo từng run trên `self`. Hãy giữ nó trong kho `ExtensionData` phạm vi task, thứ mà host tạo cho mỗi lead run và mỗi lần thực thi subagent rồi loại bỏ khi nó kết thúc. Bên trong hook, lấy nó ra từ runtime:
+
+```python
+from deerflow_extension_api import task_store_from_runtime
+
+
+class CountingMiddleware(AgentMiddleware):
+    async def awrap_tool_call(self, request, handler):
+        store = task_store_from_runtime(getattr(request, "runtime", None))
+        if store is not None:
+            store.get_or_init(ToolCallCount, ToolCallCount).value += 1
+        return await handler(request)
+```
+
+`task_store_from_runtime()` trả về `None` khi không có task đang chạy, ví dụ khi harness chạy mà không có Gateway run bao quanh. Hãy cho đi qua trong trường hợp đó. `ExtensionData` được đánh khóa theo kiểu, nên hãy định nghĩa lớp riêng cho mỗi giá trị bạn lưu: hai extension không thể xung đột khóa, và bạn không bao giờ ghi trực tiếp vào ngữ cảnh runtime.
+
+## Định danh trong trace
+
+LangChain yêu cầu tên middleware duy nhất và dùng chúng làm định danh trace và ID node của đồ thị. Host đặt tên mỗi wrapper là `extension_<entry point>_<class name>_<n>`, với các ký tự không an toàn được thay bằng dấu gạch dưới. Ví dụ, middleware ở phần Bắt đầu nhanh xuất hiện là `extension_deerflow_extension_hello_install_ToolTimer_0`.
+
+## Lỗi thường gặp
+
+- **Kỳ vọng sửa đổi được lệnh gọi.** Hook wrap chỉ mang tính quan sát trong bản phát hành này. Đối với hành vi định hình request, hãy dùng `extensions.middlewares` (xem [Tùy biến](/docs/harness/customization)), vốn không áp đặt wrapper, và chấp nhận rằng đó là cấu hình được tin cậy thay vì một contract.
+- **Chỉ triển khai `wrap_tool_call`.** Các run của Gateway đi theo đường async, nên middleware chỉ có sync sẽ không thấy gì ở đó.
+- **Làm việc nặng trong `contribute_middlewares()`.** Nó chạy ở mỗi lần lắp ráp agent. Hãy dựng các client tốn kém một lần trong `install()`, hoặc khởi tạo lazy trong app store.
+- **Phụ thuộc vào điểm neo cụ thể.** Hãy chọn placement theo cam kết bạn cần, không theo thành phần lân cận mà nó tình cờ đứng cạnh hôm nay.

@@ -21,11 +21,12 @@ import "nextra-theme-docs/style.css";
 const i18n = [
   { locale: "en", name: "English" },
   { locale: "zh", name: "中文" },
+  { locale: "vi", name: "Tiếng Việt" },
 ];
 
 export default async function DocLayout({ children, params }) {
   const { lang: requestedLang } = await params;
-  // Docs MDX ships for en/zh only; UI locales like vi must not call Nextra
+  // Docs MDX ships for en/zh/vi only; unsupported locales must not call Nextra
   // with a missing content tree (SSR TypeError). Deep paths are rewritten by
   // nginx when present; this layout guard covers direct Next access.
   if (!isSupportedDocsLang(requestedLang)) {

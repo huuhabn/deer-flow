@@ -1,0 +1,124 @@
+---
+title: Khả năng quan sát
+description: Cách thẻ tác vụ suy ra trạng thái của nó, các trường của sự kiện SSE và sự kiện lượt chạy được lưu trữ bền vững, phân bổ mức sử dụng token, đối chiếu Langfuse và trace id, cùng API truy vấn lô bền vững.
+---
+
+import { Callout } from "nextra/components";
+
+# Khả năng quan sát
+
+## Thẻ tác vụ (Task card)
+
+Mỗi lệnh gọi `task` trong cuộc hội thoại có một thẻ tác vụ con (`SubtaskCard`). Dữ liệu của nó đến từ ba nguồn:
+
+| Thông tin               | Nguồn                                                                                                                                      |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| Tên model, tổng token   | Trực tiếp từ sự kiện `task_started` / `task_running`; sau khi tải lại trang thì lấy từ metadata kết quả công cụ `subagent_model_name` / `subagent_token_usage` |
+| Dòng thời gian từng bước | Trực tiếp từ sự kiện `task_running`; khi thẻ được mở rộng mà chưa có bước cục bộ, được điền lại từ endpoint sự kiện lượt chạy dưới dạng `subagent.step` |
+| Trạng thái kết thúc     | Chỉ từ metadata kết quả công cụ `subagent_status`, không bao giờ suy luận từ `task_completed` và các sự kiện tương tự                      |
+
+Ánh xạ trạng thái: `completed` hiển thị là hoàn thành; `failed`, `cancelled`, `timed_out` và `polling_timed_out` đều hiển thị là thất bại. Metadata có cấu trúc nhưng chưa có trạng thái được tính là đang tiến hành. Chỉ các tin nhắn cũ hoàn toàn không có metadata có cấu trúc mới quay về phân tích tiền tố văn bản.
+
+Khi không có kết quả công cụ (ví dụ sau khi người dùng nhấn dừng), thẻ vẫn ở trạng thái đang tiến hành trong khi lượt hiện tại đang tải và chuyển sang thất bại ngay khi lượt kết thúc mà không có kết quả. Sau khi tải lại trang, trạng thái lấy từ metadata tin nhắn công cụ đã checkpoint và các bước lấy từ phần điền lại sự kiện; không có dữ liệu nào bị mất.
+
+Nhãn token được kiểm soát bởi `token_usage.enabled`, mà frontend đọc từ `GET /api/models` dưới dạng `token_usage.enabled`.
+
+## Sự kiện tùy chỉnh SSE
+
+Trong quá trình ủy thác, công cụ `task` phát ra các sự kiện tùy chỉnh sau qua stream writer. `task_id` luôn là `tool_call_id` của provider, khớp 1-1 với thẻ; execution id phía server không bao giờ bị lộ ra ngoài.
+
+| Sự kiện          | Payload                                                                        | Ghi chú                                                                                                         |
+| ---------------- | ------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------- |
+| `task_started`   | `task_id`, `description`, `model_name`                                         | `description` lấy theo `prompt` nếu thiếu                                                                       |
+| `task_running`   | `task_id`, `message`, `message_index`, `total_messages`, `usage`, `model_name` | Một lần cho mỗi tin nhắn subagent; `usage` là bản chụp tích lũy, nên bên tiêu thụ thay thế chứ không cộng dồn   |
+| `task_completed` | `task_id`, `result`, `usage`, `model_name`                                     |                                                                                                                 |
+| `task_failed`    | `task_id`, `error`, `usage`, `model_name`                                      | Trường hợp "tác vụ biến mất khỏi registry" chỉ mang `task_id` và `error`                                        |
+| `task_cancelled` | `task_id`, `error`, `usage`, `model_name`                                      |                                                                                                                 |
+| `task_timed_out` | `task_id`, `error` (vắng mặt với timeout polling), `usage`, `model_name`       | Timeout polling cũng phát ra sự kiện này, trong khi trạng thái kết quả công cụ là `polling_timed_out`; không có sự kiện riêng cho timeout polling |
+
+## Sự kiện lượt chạy được lưu trữ bền vững
+
+Run worker lưu trữ bền vững các sự kiện đó vào kho sự kiện lượt chạy dưới danh mục `subagent`:
+
+| Sự kiện          | Nội dung                                                                                                                                    |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| `subagent.start` | `task_id`, `description`                                                                                                                    |
+| `subagent.step`  | `task_id`, `message_index`, `kind` (`ai` hoặc `tool`), `text`, `truncated`; bước của trợ lý thêm `tool_calls`, bước công cụ thêm `tool_name` |
+| `subagent.end`   | `task_id`, `status` (`completed` / `failed` / `cancelled` / `timed_out`), `model_name`, `usage`, và `result` hoặc `error` kèm cờ cắt bớt    |
+
+Văn bản mỗi bước bị giới hạn ở 8.192 ký tự. Sự kiện được ghi theo lô 25 mục và `subagent.end` đẩy ghi (flush) ngay lập tức. Chỉ những lần ghi được xác nhận tường minh là chưa commit mới được đưa lại vào bộ đệm để thử lại (bao gồm lỗi DB tạm thời trước khi commit và rollback I/O JSONL thành công). Ba lần thử thất bại liên tiếp, một lỗi mơ hồ, hoặc việc hủy kho lưu trữ sẽ dừng việc lưu trữ sự kiện subagent cho lượt chạy đó và giải phóng các payload đang chờ. Truyền phát trực tiếp (live streaming) vẫn tiếp tục, nhưng lịch sử khi tải lại có thể không đầy đủ. Bước hoàn tất ghi log số lượng sự kiện chưa xác nhận và bị bỏ qua kèm một mẫu giới hạn các task ID bị ảnh hưởng. Một lô chưa xác nhận có thể đã được lưu trữ rồi; số lượng đó không phải là số lượng sự kiện chắc chắn bị mất.
+
+Endpoint truy vấn:
+
+```
+GET /api/threads/{thread_id}/runs/{run_id}/events?event_types=subagent.step&task_id=<tool_call_id>&limit=500&after_seq=<seq>
+```
+
+`event_types` phân tách bằng dấu phẩy, `limit` mặc định 500 với tối đa 2.000, và `after_seq` phân trang tiến tới. Endpoint yêu cầu quyền `runs:read` và quyền sở hữu thread. Schema sự kiện nằm trong `contracts/run_event_stream_contract.json` ở thư mục gốc repository.
+
+## Metadata kết quả công cụ
+
+`ToolMessage` kết thúc của một `task` mang các khóa sau trong `additional_kwargs`; chúng là contract chính thức cho frontend và các bên tiêu thụ khác:
+
+| Khóa                          | Ý nghĩa                                                             |
+| ----------------------------- | ------------------------------------------------------------------- |
+| `subagent_status`             | Một trong năm trạng thái kết thúc                                   |
+| `subagent_stop_reason`        | `token_capped` / `turn_capped` / `loop_capped` / `model_length_capped`, tùy chọn |
+| `subagent_error`              | Văn bản lỗi cho các kết quả khác `completed`, tối đa 2.000 ký tự    |
+| `subagent_result_brief`       | Tóm tắt kết quả cho `completed`, tối đa 2.000 ký tự                 |
+| `subagent_result_sha256`      | SHA-256 của kết quả đầy đủ                                          |
+| `subagent_model_name`         | Model thực tế đã sử dụng                                            |
+| `subagent_token_usage`        | `input_tokens` / `output_tokens` / `total_tokens`                   |
+| `subagent_tool_receipts`      | Bản chụp biên nhận của subagent                                     |
+| `subagent_receipt_verdict`    | Phán quyết xác minh trích dẫn                                       |
+| `subagent_acceptance_verdict` | Phán quyết danh sách kiểm tra nghiệm thu                            |
+
+Contract liên ngôn ngữ được ghim trong `contracts/subagent_status_contract.json` (phiên bản 2): các giá trị trạng thái hợp lệ, các giá trị `stop_reason` hợp lệ và quy tắc rằng phần thân văn bản chỉ là nội dung hiển thị. Tên model, mức dùng token, nghiệm thu và các trường tương tự là phần mở rộng bổ sung mà các bên tiêu thụ cũ hơn có thể bỏ qua.
+
+## Phân bổ mức sử dụng token
+
+Mỗi lần gọi model của subagent được `SubagentTokenCollector` ghi lại với bên gọi `subagent:<name>`, ghi nhận run id nguồn, tên model và input / output / total tokens; một lần trúng prompt-cache sẽ cộng thêm `cache_read_tokens` (chỉ có mặt khi lớn hơn 0). Khi subagent kết thúc, các bản ghi này chảy vào nhật ký của lượt chạy cha, rơi vào nhóm bên gọi `subagent` và được phân bổ cho đúng model đã tạo ra chúng.
+
+Endpoint truy vấn:
+
+```
+GET /api/threads/{thread_id}/token-usage?include_active=false
+```
+
+Phản hồi chứa tổng của thread, tổng input / output, số lượt chạy, `by_model`, `by_caller` (`lead_agent` / `subagent` / `middleware`) và mức sử dụng ngữ cảnh. `by_model` được tổng hợp từ chi tiết theo từng model của mỗi lượt chạy, nên một subagent chạy trên model khác sẽ không bị tính vào model của Lead Agent; các lượt chạy cũ không có chi tiết phân tách sẽ quay về dùng tên model cấp lượt chạy. Việc tính toán chi phí định giá riêng đầu vào không trúng cache, đầu vào trúng cache và đầu ra theo từng model.
+
+## Langfuse
+
+Các span của subagent được gán cho thread cha: `session_id` là `thread_id` cha, `user_id` là người dùng hiện tại, tên trace là `subagent:<name>` (chữ thường, dấu gạch dưới thay bằng dấu gạch ngang), và thẻ (tags) mang thông tin môi trường và model. Thẻ LangChain tương tự là `subagent:<name>`. Mở một thread trong chế độ xem Langfuse Sessions sẽ hiển thị mọi subagent mà nó đã điều phối. `deerflow_trace_id` ở cấp request cũng được ghi vào metadata của trace.
+
+## Request trace id
+
+Mỗi request Gateway có một `X-Trace-Id` (kế thừa từ header của request hoặc được tạo mới). Id này đi cùng lượt chạy vào các subagent, bản ghi lượt chạy, metadata checkpoint và các trace Langfuse. Việc log có in ra id này hay không phụ thuộc vào `logging.enhance.enabled`. Các dòng log của subagent còn mang thêm một `trace_id` ngắn 8 ký tự, định dạng `[trace=1a2b3c4d]`, để ghép nối đầu ra của một lần ủy thác trong log Gateway.
+
+## Sự kiện phát hiện vòng lặp
+
+Khi một subagent kích hoạt phát hiện vòng lặp, một sự kiện `middleware:loop_detection` (danh mục `middleware`) được ghi lại thông qua proxy nhật ký của lượt chạy cha, với `hook`, `action` và `changes`: `is_subagent`, `agent_id` (tên cấu hình subagent), `detection_layer`, `tool_names`, `count` và `threshold`. `is_subagent` và `agent_id` được quyết định ở phía server; các giá trị do client gửi lên bị loại bỏ. Các worker của lô bền vững không có nhật ký lượt chạy cha nên không phát ra sự kiện nào. Truy vấn chúng qua cùng endpoint `/events` với `event_types=middleware:loop_detection`.
+
+## API lô bền vững
+
+Các lô bền vững không có SSE; giao diện workspace thực hiện polling mỗi 2 giây khi lô đang hoạt động và mỗi 15 giây trong trường hợp ngược lại. Các route HTTP nằm dưới `/api/threads/{thread_id}/subagent-batches` và được giới hạn theo chủ sở hữu:
+
+| Phương thức và đường dẫn                  | Mục đích                                                                                 |
+| ----------------------------------------- | ---------------------------------------------------------------------------------------- |
+| `GET ""`                                  | Liệt kê các lô của thread, `limit` từ 1 đến 100, mặc định 20                             |
+| `GET /{batch_id}`                         | Chi tiết lô kèm số lượng mục theo từng trạng thái                                        |
+| `GET /{batch_id}/items`                   | Các mục phân trang: `offset`, `limit` (1 đến 500, mặc định 100), bộ lọc `status` tùy chọn |
+| `POST /{batch_id}/pause`                  | Tạm dừng                                                                                 |
+| `POST /{batch_id}/resume`                 | Tiếp tục                                                                                 |
+| `POST /{batch_id}/cancel`                 | Hủy; trả 503 khi worker không chạy                                                       |
+| `POST /{batch_id}/items/{item_id}/retry`  | Thử lại một mục `failed`; trả 409 nếu không phải hoặc khi lô đã bị hủy                   |
+| `GET /{batch_id}/items/{position}`        | Đọc một báo cáo theo phạm vi chủ sở hữu/thread và bản chụp bằng chứng đã thu thập        |
+| `GET /{batch_id}/results.jsonl`           | Truyền phát mọi mục dưới dạng NDJSON, bao gồm kết quả đầy đủ và phán quyết nghiệm thu    |
+
+Trạng thái lô: `queued`, `running`, `paused` là đang hoạt động; `completed`, `failed`, `cancelled` là kết thúc. Trạng thái mục: `pending` đang chờ và không tính là đang hoạt động; `queued`, `leased`, `running` là đang hoạt động; `succeeded`, `failed`, `cancelled` là kết thúc. Khi một lô kết thúc với các mục thất bại và không có mục nào thành công, trạng thái của nó là `failed`, ngược lại là `completed`.
+
+Route đọc mục đã chọn là contract xem xét trên trình duyệt. `position` là vị trí gửi bất biến, và phản hồi chứa báo cáo đã lưu, các trường thực thi/nghiệm thu và một bản chụp `evidence` có giới hạn từ lượt chạy đã hoàn tất. Nó không bao giờ trả về prompt gốc hay đặc tả thực thi, không bao giờ gọi lại provider và vẫn đọc được khi worker đã dừng. Bảng điều khiển lô của workspace mở chế độ xem chi tiết này theo yêu cầu; việc polling danh sách mục rút gọn vẫn chỉ trả về bản xem trước.
+
+## Extension observer
+
+Các extension có observer vòng đời tác vụ được thông báo khi mỗi subagent bắt đầu và kết thúc: `TaskInfo.kind` là `subagent`, `task_id` là execution id phía server, `parent_task_id` là run id cha, và `agent_name` là tên subagent. `TaskOutcome` khi dừng là `completed`, `aborted` (bị hủy), hoặc `failed` (mọi trường hợp khác). Các lượt chạy không có `run_id`, chẳng hạn như tích hợp trực tiếp, không kích hoạt thông báo.

@@ -1,0 +1,124 @@
+---
+title: Agent sử dụng Tool phải xử lý đúng tín hiệu dừng an toàn từ Provider
+description: Tại sao không được thực thi các lời gọi tool còn sót lại trong phản hồi của model đã bị dừng vì lý do an toàn, và cách cấu hình bộ phát hiện provider trong DeerFlow.
+date: 2026-05-22
+tags:
+  - Safety
+  - Agents
+  - Model Providers
+---
+
+## Agent sử dụng Tool phải xử lý đúng tín hiệu dừng an toàn từ Provider
+
+Khi một nhà cung cấp mô hình lớn (provider) quyết định rằng đầu vào hoặc đầu ra đã kích hoạt chính sách an toàn, hệ quả quan trọng không chỉ là việc model nói ít đi. Ứng dụng cần biết rằng lượt sinh nội dung hiện tại đã bị chấm dứt. Trong một giao diện chat thông thường, điều này có thể xuất hiện dưới dạng lời từ chối, văn bản bị lọc hoặc phản hồi lỗi. Đối với một Agent có khả năng gọi tool, rủi ro cao hơn nhiều: nếu provider đã dừng quá trình sinh nội dung trong khi phản hồi vẫn chứa `tool_calls`, các tham số của những tool đó có thể chỉ mới được sinh ra một phần.
+
+Những lời gọi tool dang dở này tuyệt đối không được thực thi như ý định bình thường. Một lời gọi `write_file` bị cắt cụt có thể ghi ra một báo cáo chưa hoàn chỉnh. Một lời gọi `bash` bị cắt cụt có thể đi vào sandbox với tham số thiếu hụt. Sau khi nhận kết quả thất bại, Agent có thể thử lại và kích hoạt lặp đi lặp lại cùng một quy tắc an toàn.
+
+[Commit triển khai](https://github.com/bytedance/deer-flow/commit/be0eae9825619b63ca0c67b253d40b5eee76a2d6) giải quyết ranh giới này: khi một provider dừng sinh nội dung kèm theo tín hiệu an toàn trong lúc phản hồi vẫn chứa các lời gọi tool, DeerFlow sẽ chặn các lời gọi tool đó trước tiên và ghi nhận lượt chạy như một sự kiện dừng an toàn (safety termination).
+
+## Tại sao Safety Termination cần được xử lý riêng
+
+Tín hiệu dừng an toàn không phải là một lý do kết thúc gọi tool bình thường.
+
+Trong một lượt gọi tool khỏe mạnh, provider chỉ thị rõ ràng cho ứng dụng rằng cần gọi các tool. Ngược lại, tín hiệu dừng an toàn cho biết điều khác: đầu ra đã bị chặn bởi chính sách của provider, hoặc quá trình sinh streaming đã bị ngắt sớm. Ngay cả khi các mảnh của lời gọi tool vẫn còn trong đối tượng phản hồi, ứng dụng không thể giả định rằng tham số JSON, nội dung tệp hay chuỗi lệnh của chúng đã đầy đủ.
+
+Trong một phiên chạy Agent thực tế, điều này tạo ra hai loại rủi ro:
+
+| Rủi ro | Tác động |
+| --- | --- |
+| Rủi ro runtime | Thực thi các tham số tool bị cắt cụt có thể tạo ra tệp hỏng, lệnh sai cú pháp, thử lại lặp đi lặp lại hoặc vòng lặp tool |
+| Rủi ro provider | Liên tục gửi các đầu vào hoặc đầu ra vi phạm tương tự tới provider làm tăng áp lực kiểm duyệt an toàn và kiểm soát lạm dụng |
+
+Rủi ro thứ hai rất đáng lưu tâm. Các provider thực thi chính sách khác nhau, nhưng tài liệu chính thức của họ đều nêu rõ rằng chính sách an toàn có thể ảnh hưởng nhiều hơn một lần hoàn thành (completion) đơn lẻ. Nó cũng có thể ảnh hưởng đến người dùng cuối, quyền truy cập API hoặc trạng thái tài khoản.
+
+## Những gì các Provider cung cấp và cách họ phản hồi
+
+Các provider không dùng chung một tên trường dữ liệu và cũng không chia sẻ chung một quy trình thực thi chính sách. Các bản triển khai cần phân biệt ít nhất hai lớp:
+
+1. Tín hiệu nào trong phản hồi này cho biết quá trình sinh đã bị dừng bởi chính sách an toàn.
+2. Những hành động tiếp theo nào mà provider đã công bố công khai khi các vấn đề an toàn liên tục tái diễn.
+
+| Provider | Tín hiệu runtime | Phản hồi hoặc khuyến nghị được công bố |
+| --- | --- | --- |
+| GLM | Các lời gọi đồng bộ có thể trả về lỗi kiểm duyệt an toàn; đầu ra streaming có thể kết thúc với `finish_reason="sensitive"` | Truyền `user_id` để phân biệt người dùng cuối; nền tảng có thể chặn yêu cầu từ người dùng cuối vi phạm để tài khoản doanh nghiệp không bị ảnh hưởng bởi hành vi lạm dụng của người dùng cuối |
+| OpenAI | Chat Completions có thể trả về `finish_reason="content_filter"` | Sử dụng Moderation và `safety_identifier`; vi phạm chính sách sử dụng lặp lại có thể dẫn đến cảnh báo, hạn chế hoặc vô hiệu hóa tài khoản |
+| Anthropic | Lời từ chối dạng streaming có thể được biểu thị qua `stop_reason="refusal"` | Đặt lại, viết lại hoặc thu hẹp ngữ cảnh sau khi bị từ chối; AUP mô tả việc giới hạn yêu cầu, chỉnh sửa đầu ra, tạm ngưng hoặc chấm dứt truy cập |
+| Gemini | Một candidate bị lọc an toàn có thể trả về `finishReason=SAFETY`, và nội dung bị chặn không được trả về | Giám sát lạm dụng bao gồm cả prompt và đầu ra; hành động tiếp theo có thể leo thang từ liên hệ nhà phát triển đến hạn chế tạm thời, tạm ngưng hoặc đóng tài khoản |
+| DeepSeek | `finish_reason` của chat completion bao gồm `content_filter` | Trường `user` có thể hỗ trợ rà soát an toàn nội dung; vi phạm hướng dẫn sử dụng tiềm ẩn có thể kích hoạt quy trình tạm ngưng tạm thời |
+
+GLM là ví dụ trực diện nhất. Tài liệu kiểm duyệt an toàn của GLM mô tả tín hiệu kết thúc an toàn khi streaming, khuyến nghị định danh người dùng cuối, và khả năng chặn yêu cầu từ những người dùng cuối vi phạm. [Tài liệu kiểm duyệt an toàn của GLM](https://docs.bigmodel.cn/cn/guide/platform/securityaudit)
+
+OpenAI định nghĩa `content_filter` là một lý do kết thúc của Chat Completions. Các thực hành tốt nhất về an toàn của hãng khuyến nghị dùng `safety_identifier` cho người dùng cuối để việc vi phạm chính sách có thể được quy trách nhiệm chính xác hơn là chỉ dựa vào một API key dùng chung. Tài liệu trợ giúp của OpenAI cũng cho biết việc vi phạm chính sách sử dụng lặp đi lặp lại có thể dẫn đến vô hiệu hóa tài khoản. [Safety best practices](https://developers.openai.com/api/docs/guides/safety-best-practices/) [Why Was My OpenAI Account Deactivated?](https://help.openai.com/en/articles/10562188)
+
+Anthropic phân biệt giữa các điểm dừng thông thường và lời từ chối an toàn trong hướng dẫn xử lý từ chối streaming của Claude: khi bộ phân loại streaming can thiệp, phản hồi có thể mang `stop_reason="refusal"`. Hãng cũng khuyến nghị ứng dụng không tiếp tục đưa nội dung bị từ chối trở lại ngữ cảnh sau đó, mà thay vào đó hãy đặt lại hội thoại, viết lại prompt hoặc thu hẹp tác vụ. AUP của Anthropic nêu rằng hãng có thể giới hạn yêu cầu, chặn hoặc chỉnh sửa đầu ra, và tạm ngưng hoặc chấm dứt quyền truy cập khi cần thiết. [Handle streaming refusals](https://platform.claude.com/docs/en/test-and-evaluate/strengthen-guardrails/handle-streaming-refusals) [Acceptable Use Policy](https://www.anthropic.com/legal/aup)
+
+Tài liệu an toàn của Gemini nhấn mạnh một dạng can thiệp khác. Một prompt có thể bị chặn trước khi sinh nội dung, và một candidate có thể bị lọc sau khi sinh. Khi một candidate phản hồi bị dừng bởi chính sách an toàn, phản hồi có thể phơi bày `finishReason=SAFETY` mà không trả về phần nội dung bị chặn. Điều khoản API của Gemini cũng nêu rõ việc giám sát lạm dụng áp dụng cho cả prompt và đầu ra, đồng thời liệt kê các biện pháp xử lý tăng dần theo mức độ. [Gemini safety settings](https://ai.google.dev/gemini-api/docs/safety-settings) [Gemini API Additional Terms of Service](https://ai.google.dev/gemini-api/terms)
+
+DeepSeek liệt kê `content_filter` là một lý do kết thúc của chat completion và mô tả trường `user` trong yêu cầu là hữu ích cho việc rà soát an toàn nội dung. Phần FAQ của hãng cũng cho biết các vi phạm tiềm ẩn đối với hướng dẫn sử dụng có thể kích hoạt quy trình tạm ngưng tạm thời. [Create Chat Completion](https://api-docs.deepseek.com/api/create-chat-completion)
+
+Một số provider can thiệp sớm hơn hoặc ở một lớp nằm ngoài thông điệp của model. Ví dụ, Azure OpenAI yêu cầu ứng dụng kiểm tra `finish_reason` vì `content_filter` có thể khiến phần hoàn thành bị bỏ dở. Amazon Bedrock Guardrails có thể trả về `stopReason="guardrail_intervened"` trong phản hồi. Trong các ví dụ về guardrail của Alibaba Cloud Model Studio, việc chặn ở phía đầu ra cũng có thể xuất hiện trực tiếp dưới dạng lỗi `DataInspectionFailed`. Tổng hợp lại, các ví dụ này cho thấy can thiệp an toàn có thể là một tín hiệu dừng trong thông điệp model hoặc một lỗi ở cấp API. Ứng dụng cần nhiều hơn một luồng xử lý. [Azure OpenAI content filtering](https://learn.microsoft.com/en-us/azure/ai-services/openai/concepts/content-filter) [Amazon Bedrock Guardrails](https://docs.aws.amazon.com/bedrock/latest/userguide/guardrails-use-converse-api.html)
+
+## Những gì DeerFlow thực hiện tại ranh giới này
+
+`SafetyFinishReasonMiddleware` có một trách nhiệm hẹp và rõ ràng. Nó không thay thế việc kiểm duyệt nội dung của provider, và cũng không viết lại mọi lời từ chối thành cùng một loại lỗi. Nó chỉ can thiệp khi cả hai điều kiện dưới đây đều đúng:
+
+1. Phản hồi từ provider mang một tín hiệu dừng an toàn đã được cấu hình.
+2. `AIMessage` hiện tại vẫn chứa `tool_calls` không rỗng.
+
+Khi can thiệp, middleware này sẽ:
+
+1. Xóa các lời gọi tool có cấu trúc và các trường lời gọi tool còn sót lại trong metadata thô của provider.
+2. Ngăn không cho các tham số tool đó đi tới tool node để thực thi.
+3. Giữ lại phần văn bản dang dở đã được sinh ra và nối thêm một giải thích hướng tới người dùng.
+4. Ghi nhận bộ phát hiện (detector), trường lý do, giá trị lý do, cùng tên và số lượng các tool bị chặn.
+5. Tránh ghi các tham số tool — vốn có thể chứa nội dung bị lọc — vào lại các sự kiện audit.
+
+Điều này giúp tín hiệu dừng an toàn được ưu tiên cao hơn sự kiện có mặt của tool calls trong phản hồi. Đối với runtime của Agent, đây là luồng điều khiển thận trọng hơn và chính xác hơn.
+
+## Cấu hình mặc định
+
+Cấu hình mặc định chỉ cần bật `safety_finish_reason`:
+
+```yaml
+safety_finish_reason:
+  enabled: true
+```
+
+Khi `detectors` không được cấu hình tường minh, DeerFlow sử dụng bộ detector tích hợp sẵn:
+
+| Detector | Giá trị khớp mặc định |
+| --- | --- |
+| `OpenAICompatibleContentFilterDetector` | `finish_reason="content_filter"` |
+| `AnthropicRefusalDetector` | `stop_reason="refusal"` |
+| `GeminiSafetyDetector` | Các giá trị `finish_reason` liên quan đến an toàn của Gemini như `SAFETY`, `BLOCKLIST`, `PROHIBITED_CONTENT`, `SPII`, và `RECITATION` |
+
+Bộ mặc định này bao phủ các đường dẫn phổ biến trong DeerFlow cho các provider tương thích OpenAI, Anthropic và Gemini. Nó không coi `finish_reason="tool_calls"` bình thường là dừng an toàn, và cũng không gộp việc cắt cụt do độ dài như `length` hay `max_tokens` vào nhóm an toàn.
+
+## Ví dụ: Mở rộng tín hiệu kết thúc an toàn khi streaming cho GLM
+
+Phản hồi streaming của GLM sử dụng `sensitive` làm giá trị kết thúc an toàn. Nếu adapter hiện tại giữ nguyên giá trị đó trong `AIMessage.response_metadata.finish_reason` hoặc `additional_kwargs.finish_reason`, bạn có thể xử lý thông qua tập lý do kết thúc có thể cấu hình trên detector tương thích OpenAI:
+
+```yaml
+safety_finish_reason:
+  enabled: true
+  detectors:
+    - use: deerflow.agents.middlewares.safety_termination_detectors:OpenAICompatibleContentFilterDetector
+      config:
+        finish_reasons: ["content_filter", "sensitive"]
+
+    - use: deerflow.agents.middlewares.safety_termination_detectors:AnthropicRefusalDetector
+
+    - use: deerflow.agents.middlewares.safety_termination_detectors:GeminiSafetyDetector
+```
+
+Có hai chi tiết cấu hình cần lưu ý ở đây.
+
+Thứ nhất, `detectors` sẽ thay thế hoàn toàn danh sách mặc định chứ không nối thêm một mục vào đó. Vì vậy, ví dụ trên giữ lại các detector của Anthropic và Gemini trong khi bổ sung giá trị `sensitive` của GLM.
+
+Thứ hai, middleware này xử lý các tín hiệu kết thúc an toàn đã đi tới được thông điệp model. Nếu provider trả về lỗi kiểm duyệt an toàn ngay ở lớp API, chẳng hạn như mã lỗi kiểm duyệt an toàn đồng bộ của GLM, phía gọi vẫn cần xử lý nó trong luồng lỗi LLM hoặc API.
+
+## Phạm vi giới hạn
+
+`SafetyFinishReasonMiddleware` giải quyết một bài toán luồng điều khiển cụ thể của Agent. Nó không phải là một giải pháp an toàn nội dung toàn diện. Nó không thay thế kiểm duyệt (moderation), cô lập quyền hạn, quản trị người dùng hay rà soát phía provider, và cũng không bao phủ mọi lời từ chối dạng văn bản thuần túy.
+
+Ranh giới này vẫn rất đáng được bảo vệ một cách tường minh: khi một provider đã dừng đầu ra vì lý do an toàn, một Agent sử dụng tool phải coi lượt đó là đầu ra bị gián đoạn, chứ không phải ý định thực thi tool.

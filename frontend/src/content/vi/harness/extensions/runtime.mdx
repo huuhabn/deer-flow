@@ -1,0 +1,205 @@
+---
+title: Mô hình Runtime
+description: Cách Gateway nạp extension khi khởi động, cách một snapshot bất biến của chúng đi theo từng run vào các subagent, phạm vi app và task cùng kho lưu trữ ExtensionData của chúng, vòng lặp thông báo và quy tắc fail-open, và nơi ghi nhận chẩn đoán.
+---
+
+import { Callout } from "nextra/components";
+
+# Mô hình Runtime
+
+Chương này mô tả những gì host làm với một extension sau khi `install()` trả về: khi nào từng phần trạng thái tồn tại, snapshot nào một run sử dụng và điều gì xảy ra khi một callback chậm hoặc thất bại. Hãy đọc kỹ trước khi viết bất kỳ đóng góp nào có lưu giữ trạng thái.
+
+## Nạp extension
+
+Extension được nạp đúng một lần, trong lúc Gateway xây dựng ứng dụng FastAPI. Trình tự như sau:
+
+1. Gateway đọc danh sách `plugins:` từ `config.yaml`. Một tệp `config.yaml` tồn tại nhưng không hợp lệ là lỗi cấu hình và dừng khởi động; chỉ tệp bị thiếu mới được bỏ qua và khi đó không có extension nào được nạp.
+2. Với từng mục, theo thứ tự danh sách:
+   1. Nếu mục khai báo `table_prefix`, tiền tố đó được đăng ký trước tiên, ngay cả khi mục đang bị tắt. Xem [Tiền tố bảng](#tiền-tố-bảng).
+   2. Nếu `enabled` là `false`, mục bị bỏ qua mà không import bất kỳ thứ gì.
+   3. Đường dẫn `use` được import và phải phân giải thành một callable.
+   4. Dấu đánh dấu `@extension(api=...)`, nếu có, được kiểm tra đối chiếu với `API_VERSION` của host. Xem [Kiểm tra phiên bản](#kiểm-tra-phiên-bản).
+   5. `install(registry, config)` chạy với một bản sao nông của `config` thuộc mục đó.
+3. Registry hoàn tất được đóng băng thành một giá trị `LoadedExtensions` bất biến, công bố làm tập dùng chung toàn tiến trình và lưu trên `app.state.extensions`.
+4. Sau khi mọi route của host được mount, các router đóng góp sẽ được mount.
+
+Gateway ghi một dòng tóm tắt khi quá trình nạp hoàn tất:
+
+```text
+Extensions loaded: 2/3 (acme_audit:install, acme_costs:install)
+```
+
+Tổng số bao gồm cả các mục bị tắt, nên `2/3` có thể có nghĩa là một lỗi hoặc một mục đang tắt. Mỗi lỗi có dòng lỗi riêng `Extension <use>: ...`.
+
+### Rollback theo vị trí
+
+Mọi thứ mà một lần gọi `install()` đăng ký đều được quy cho mục đó. Nếu `install()` ném ngoại lệ giữa chừng, host gỡ bỏ chính xác các đăng ký được tạo kể từ khi lời gọi bắt đầu và chuyển sang mục tiếp theo. Một extension đăng ký dở dang còn tệ hơn là không có, vì dữ liệu nó tạo ra trông có vẻ đầy đủ.
+
+Rollback dựa theo vị trí thay vì theo tên, nên hai mục có thể dùng chung `use` với `config` khác nhau. Thực thể thứ hai bị lỗi không bao giờ xóa các đăng ký của thực thể thứ nhất.
+
+### `required`
+
+Với mặc định `required: false`, mọi lỗi ở các bước 2.3 đến 2.5 được ghi log và extension bị bỏ qua. Với `required: true`, lỗi tương tự ném `ExtensionLoadError` và Gateway không khởi động:
+
+```text
+ExtensionLoadError: required extension acme_audit:install failed to install
+```
+
+Chỉ dành `required: true` cho các extension mà sự vắng mặt của chúng khiến việc triển khai bị sai, chẳng hạn một luồng audit bắt buộc. Việc khôi phục đòi hỏi quyền truy cập shell để sửa `config.yaml`.
+
+### Kiểm tra phiên bản
+
+Thiếu dấu đánh dấu thì bỏ qua kiểm tra. Ngược lại, quy tắc trước 1.0 là: cùng major và minor với host, và patch không mới hơn của host. Từ 1.0 trở đi sẽ là: cùng major, và minor cùng patch không mới hơn của host. Với host ở `0.2.1`:
+
+| `@extension(api=...)` | Kết quả                                                                           |
+| --------------------- | --------------------------------------------------------------------------------- |
+| không trang trí       | Được nạp                                                                          |
+| `"0.2"`, `"0.2.0"`, `"0.2.1"` | Được nạp                                                                  |
+| `"0.2.2"`             | Bị từ chối: extension có thể dùng các bổ sung mà host này chưa có                  |
+| `"0.1.9"`, `"0.3.0"`, `"1.0"` | Bị từ chối: khác minor trước 1.0 hoặc khác major                           |
+| `"0.2.x"`             | Bị từ chối: không phải chuỗi số phân cách bằng dấu chấm                           |
+
+Thông báo từ chối nêu rõ dải phiên bản cần cài đặt:
+
+```text
+Extension acme_audit:install: extension requires extension-api 0.2.2, host provides 0.2.1. Install a matching version: pip install 'deerflow-extension-api>=0.2.2,<0.3'
+```
+
+Dấu đánh dấu là lưới an toàn cho các lần cài đặt `--no-deps` và bản checkout editable. Dải phụ thuộc `deerflow-extension-api` trong gói của bạn mới là cơ chế tương thích chính.
+
+### Tiền tố bảng
+
+Một extension giữ các bảng cơ sở dữ liệu riêng dưới SQLAlchemy `MetaData` và chuỗi migration riêng sẽ khai báo tiền tố mà nó sở hữu:
+
+```yaml filename="config.yaml"
+plugins:
+  - name: acme
+    use: acme_audit:install
+    table_prefix: acme_
+```
+
+Host loại trừ các bảng có tiền tố đó khỏi `alembic revision --autogenerate`, nên migration của host không bao giờ đề xuất xóa chúng. Tiền tố được đăng ký ngay cả với mục bị tắt hoặc lỗi, vì các bảng có thể đã tồn tại. Tiền tố rỗng bị từ chối khi xác thực cấu hình. Tiền tố trùng với tên bảng của host luôn hủy khởi động, bất kể `required` đặt thế nào.
+
+## Snapshot
+
+`LoadedExtensions` là bất biến. Mỗi lead run phân giải nó một lần khi run bắt đầu và dùng chính đối tượng đó cho task store, thông báo vòng đời và dựng agent. Run cũng công bố snapshot đó trên ngữ cảnh runtime của nó, và tool `task` đọc lại nó, nhờ vậy mọi subagent mà run ủy quyền đều được dựng từ cùng thế hệ extension với Lead Agent. Giá trị do caller cung cấp dưới khóa nội bộ đó của host không bao giờ được tin cậy.
+
+Các caller không công bố snapshot, như `DeerFlowClient` nhúng hoặc LangGraph Server độc lập, sẽ lùi về dùng tập dùng chung toàn tiến trình.
+
+Vì việc nạp chỉ diễn ra lúc khởi động, tập toàn tiến trình không thay đổi khi Gateway đang chạy. Việc gắn kết theo từng run có ý nghĩa cho các host và bài kiểm thử thay thế nó, và đảm bảo một run không bao giờ trộn lẫn hai thế hệ.
+
+## Phạm vi và kho lưu trữ
+
+Host trao cho extension các kho lưu trữ `ExtensionData` thay vì để chúng giữ trạng thái toàn cục. Mỗi kho thuộc về một phạm vi và bị loại bỏ khi phạm vi đó kết thúc.
+
+| Phạm vi       | `scope_id`                                                                   | Được tạo                                     | Bị loại bỏ                   |
+| ------------- | ---------------------------------------------------------------------------- | -------------------------------------------- | ---------------------------- |
+| App           | `"app"`                                                                      | Khi registry được đóng băng lúc khởi động    | Cùng tiến trình Gateway      |
+| Lead task     | Run id                                                                       | Khi run bắt đầu, trước `on_task_start`       | Sau `on_task_stop`           |
+| Subagent task | Tool-call id ủy quyền, hoặc subagent execution id khi không có               | Trước `on_task_start` của subagent           | Sau `on_task_stop` của nó    |
+| Detached      | `"detached"`                                                                 | Cho một thông báo không có task đang chạy    | Ngay sau thông báo đó        |
+
+Mỗi callback đều nhận kho lưu trữ của phạm vi hiện tại, nên bạn không cần tự bắt giữ hay kiểm tra xem nó có bị cũ không.
+
+Task store chỉ được cấp phát khi có ít nhất một middleware contributor, task-lifecycle contributor, system-model observer hoặc context-compaction observer được đăng ký. Extension chỉ đăng ký service, router hoặc assembly observer không tốn chi phí nào cho mỗi run.
+
+App store được chia sẻ bởi mọi extension trong tiến trình. Điều này an toàn vì các kho lưu trữ được đánh khóa theo kiểu, như mô tả bên dưới.
+
+### Kho lưu trữ detached
+
+Một số thông báo không có task đang sống. Trích xuất bộ nhớ thường chạy trên luồng nền sau khi run kết thúc, và lệnh `/compact` thủ công chạy bên ngoài mọi run. Chúng nhận một kho mới có `scope_id` là `"detached"`. Mọi thứ ghi vào đó bị loại bỏ ngay khi thông báo kết thúc, nên hãy ghi vào app store nếu giá trị cần tồn tại lâu hơn lời gọi.
+
+## ExtensionData
+
+```python
+class ExtensionData:
+    scope_id: str
+    def get(self, typ: type[T]) -> T | None
+    def get_or_init(self, typ: type[T], init: Callable[[], T]) -> T
+    def set(self, value: T) -> None
+    def remove(self, typ: type[T]) -> T | None
+```
+
+- **Đánh khóa theo kiểu.** `set(value)` lưu chính xác dưới `type(value)`; lớp con là các khóa riêng biệt. Hãy định nghĩa một lớp nhỏ cho mỗi giá trị bạn giữ. Hai extension không thể xung đột trừ khi dùng chung một lớp.
+- **An toàn luồng (thread-safe).** Mọi phương thức đều giữ khóa tái nhập (re-entrant lock), nên cùng một kho có thể dùng từ middleware, lifecycle hook và observer trên các luồng khác nhau.
+- **`init` chạy dưới khóa.** `get_or_init` gọi `init()` trong khi giữ khóa, nên hai caller đồng thời không bao giờ tạo hai giá trị. Hãy giữ `init` nhẹ: tạo một container rỗng và làm việc nặng theo kiểu lazy bên trong nó.
+- **Tự đồng bộ giá trị bên trong.** Kho chỉ bảo vệ map của chính nó, không bảo vệ các đối tượng nằm trong đó. Một bộ đếm được cập nhật từ các lệnh gọi tool đồng thời cần có khóa riêng, như [ví dụ đi kèm](https://github.com/bytedance/deer-flow/tree/main/examples/deerflow-extension-example) đã làm.
+
+```python
+from dataclasses import dataclass, field
+from threading import Lock
+
+
+@dataclass
+class ToolCallCount:
+    value: int = 0
+    _lock: Lock = field(default_factory=Lock, repr=False)
+
+    def increment(self) -> None:
+        with self._lock:
+            self.value += 1
+
+
+counts = task_store.get_or_init(ToolCallCount, ToolCallCount)
+counts.increment()
+```
+
+## Chính sách của Host
+
+`HostPolicySnapshot` là một bản chiếu hẹp các giới hạn mà host thực thi. Nó đi tới extension qua `AgentBuildContext.policy` và `ExtensionRuntimeDeps.policy`. Mọi trường đều có giá trị mặc định để các bổ sung sau này vẫn tương thích.
+
+| Trường                  | Nguồn trong `config.yaml`                                | Khi không bật         |
+| ----------------------- | -------------------------------------------------------- | --------------------- |
+| `token_budget_enabled`  | `token_budget.enabled`                                   | `False`               |
+| `max_input_tokens`      | `token_budget.max_input_tokens`                          | `None`                |
+| `max_output_tokens`     | `token_budget.max_output_tokens`                         | `None`                |
+| `max_total_tokens`      | `token_budget.max_tokens`                                | `None`                |
+| `budget_warn_fraction`  | `token_budget.warn_threshold`                            | `None`                |
+| `budget_hard_fraction`  | `token_budget.hard_stop_threshold`                       | `None`                |
+| `max_subagents_per_run` | Tổng số ủy quyền hiệu lực mỗi run cho Lead Agent         | `None` cho subagent   |
+
+Năm trường token đều là `None` bất cứ khi nào ngân sách token bị tắt. Build context của subagent chiếu ngân sách subagent (`subagents.token_budget`, hoặc phần ghi đè theo từng agent khi được cấu hình) thay vì của Lead Agent.
+
+## Thông báo và fail-open
+
+Task-lifecycle hook và observer được thông báo thông qua một helper duy nhất với cùng quy tắc ở mọi nơi:
+
+- **Thứ tự đăng ký.** Các contributor chạy tuần tự theo thứ tự chúng được đăng ký.
+- **Cô lập.** Ngoại lệ từ một contributor được ghi log kèm entry point của nó và không bỏ qua contributor tiếp theo.
+- **Một ngân sách dùng chung.** Thông báo vòng đời tác vụ có **3 giây** cho tất cả contributor cộng lại, cho cả lead run và subagent. Contributor nào vẫn đang chạy khi hết ngân sách sẽ bị hủy, và mọi contributor phía sau bị bỏ qua kèm cảnh báo:
+
+  ```text
+  Extension acme_audit:install: on_task_start timed out for task 7f3c...; the 3.0s notification budget was spent
+  Extension acme_costs:install: on_task_start skipped for task 7f3c...; the 3.0s notification budget was spent
+  ```
+
+  Ngân sách áp dụng riêng cho mỗi `on_task_start` và `on_task_stop`. Hãy giữ các lifecycle hook chỉ làm việc ghi sổ và chuyển việc chậm sang một [dịch vụ](/docs/harness/extensions/services-and-routes).
+- **Một vòng lặp sự kiện.** Gateway đăng ký event loop phục vụ của mình làm vòng lặp thông báo extension. Subagent có thể chạy trên event loop riêng, nhưng lifecycle hook và thông báo observer của chúng được điều phối về vòng lặp của Gateway. Nhờ vậy extension chỉ chạm vào các tài nguyên mà nó khởi tạo, như client và connection pool, trên đúng vòng lặp sở hữu chúng.
+
+### Hủy bỏ (Cancellation)
+
+`asyncio.CancelledError` tới được contributor vì hai lý do không liên quan nhau, và host phân biệt chúng dựa vào nguồn phát sinh:
+
+- **Task của host đang bị hủy**, ví dụ do người dùng nhấn dừng hoặc Gateway đang tắt. Lỗi lan truyền tiếp và các contributor còn lại không được gọi.
+- **Chính contributor tự ném ra**, ví dụ qua một timeout nội bộ xây dựng trên cancellation. Lỗi được cô lập như mọi ngoại lệ khác, ghi log là `raised CancelledError`, và contributor tiếp theo vẫn chạy. Một lần hủy tự phát không thể khiến một run vốn thành công bị kết thúc như đã hủy.
+
+`KeyboardInterrupt` và `SystemExit` luôn lan truyền.
+
+### Tắt máy (Shutdown)
+
+Khi tắt máy, Gateway ngừng nhận các quan sát fire-and-forget mới, như memory, compaction và các system call bị hủy, trước khi xả bộ nhớ (flush memory). Nó giữ vòng lặp thông báo cho đến khi các run và subagent đang chạy rút hết, nên các hook `on_task_stop` của chúng vẫn chạy.
+
+## Chẩn đoán (Diagnostics)
+
+Chẩn đoán là một sự cố được quy cho một extension. Mọi chẩn đoán được ghi vào log của Gateway với entry point làm tiền tố. Lỗi nạp, lỗi dựng và cô lập middleware, từ chối mount router, và lỗi start/stop service cũng được thu thập trong một danh sách trực tiếp trên `app.state.extension_diagnostics`, giữ tối đa **1000** mục gần nhất.
+
+Quản trị viên có thể đọc danh sách đó qua `GET /api/plugins/diagnostics`. Endpoint này trả về định danh entry-point, mức độ và các bản tóm tắt an toàn cố định; các chuỗi nguồn không nhận diện được sẽ bị che giấu (redact). Thông điệp thô, cấu hình, đường dẫn và traceback vẫn ở lại trong log của Gateway. Phản hồi không được cache và việc đọc không xóa danh sách. Nó chỉ bao phủ tiến trình Gateway hiện tại. Người dùng thường và thông tin xác thực PAT, kể cả PAT của quản trị viên, không thể dùng endpoint này.
+
+Lỗi của task-lifecycle hook và observer được ghi log nhưng không thêm vào danh sách đó.
+
+<Callout type="info">
+  Để xác nhận một extension đã được nạp, hãy tìm dòng `Extensions loaded: N/M (...)`
+  khi khởi động. Nếu không có dòng này nghĩa là Gateway chưa bao giờ đọc danh sách
+  `plugins:`, ví dụ vì các mục đang nằm trong `extensions_config.json` thay vì
+  `config.yaml`.
+</Callout>

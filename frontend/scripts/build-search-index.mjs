@@ -15,7 +15,7 @@ import * as pagefind from "pagefind";
 
 const SITE_DIR = ".next/server/app";
 const OUTPUT_DIR = "public/_pagefind";
-const LOCALE_BY_PREFIX = { en: "en-US", zh: "zh-CN" };
+const LOCALE_BY_PREFIX = { en: "en-US", zh: "zh-CN", vi: "vi-VN" };
 
 async function* htmlFiles(dir) {
   for (const entry of await readdir(dir, { withFileTypes: true })) {

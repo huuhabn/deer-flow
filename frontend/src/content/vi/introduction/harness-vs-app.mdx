@@ -1,0 +1,106 @@
+---
+title: Harness và App
+description: "DeerFlow có hai lớp liên quan chặt chẽ với nhau nhưng phục vụ những mục đích khác nhau."
+---
+
+import { Callout } from "nextra/components";
+
+# Harness và App
+
+<Callout type="info" emoji="⚙️">
+  DeerFlow App là ứng dụng Super Agent theo chuẩn thực hành tốt nhất được xây dựng trên nền DeerFlow Harness, trong khi DeerFlow Harness là Python SDK và nền tảng runtime để bạn tự xây dựng hệ thống agent của riêng mình.
+</Callout>
+
+DeerFlow có hai lớp liên quan chặt chẽ với nhau nhưng phục vụ những mục đích khác nhau:
+
+- **DeerFlow Harness** là nền tảng runtime.
+- **DeerFlow App** là ứng dụng theo chuẩn thực hành tốt nhất được xây dựng trên nền tảng đó.
+
+Hiểu rõ sự phân biệt này sẽ giúp bạn theo dõi phần còn lại của tài liệu dễ dàng hơn nhiều.
+
+## Harness là lớp runtime
+
+**DeerFlow Harness** là hệ thống có thể tái sử dụng để xây dựng và vận hành các agent dài hạn.
+
+Nó cũng được phân phối dưới dạng **thư viện Python SDK**, giúp các lập trình viên sử dụng DeerFlow như một nền tảng có thể lập trình để xây dựng hệ thống Super Agent của riêng họ thay vì bắt đầu từ đầu.
+
+Nó cung cấp các năng lực runtime cốt lõi giúp agent hữu ích trong công việc thực tế:
+
+- skills,
+- sử dụng tool,
+- thực thi trong sandbox,
+- memory,
+- điều phối subagent,
+- quản lý context, và
+- hành vi runtime có thể cấu hình.
+
+Nếu bạn muốn tự xây dựng sản phẩm agent, tích hợp DeerFlow vào một hệ thống sẵn có, hoặc tùy biến sâu lớp runtime, thì Harness là phần bạn nên tập trung.
+
+Harness là phần nền tảng. Nó là thành phần giúp DeerFlow có thể lập trình, mở rộng và tái sử dụng.
+
+## App là bản triển khai tham chiếu
+
+**DeerFlow App** là một ứng dụng Super Agent hoàn chỉnh được xây dựng bằng Harness.
+
+Thay vì chỉ phơi bày các thành phần nguyên thủy của runtime, nó cho thấy trải nghiệm DeerFlow hướng production trông như thế nào khi những thành phần đó được lắp ghép thành một sản phẩm hoàn chỉnh có thể sử dụng ngay. Nói cách khác, App không tách rời khỏi Harness. Nó là bản triển khai theo chuẩn thực hành tốt nhất của những gì Harness mang lại.
+
+Đó là lý do App là cách dễ nhất để hiểu DeerFlow như một hệ thống đang vận hành: nó minh họa cách runtime, UI, các workflow và phần vận hành kết hợp với nhau tại một nơi.
+
+## Tại sao App lại quan trọng
+
+Nhiều đội ngũ không chỉ muốn hạ tầng cho agent. Họ muốn một ứng dụng dùng được ngay, đã giải quyết sẵn các bài toán phổ biến về sản phẩm và vận hành xung quanh việc chạy agent.
+
+DeerFlow App đáp ứng nhu cầu đó.
+
+Nó thể hiện DeerFlow như một **ứng dụng Super Agent** thay vì chỉ là một tập hợp các khối xây dựng cấp thấp. Điều đó có nghĩa là người dùng tương tác với một hệ thống hoàn chỉnh có thể quản lý hội thoại, chạy tác vụ, tạo artifact và cung cấp các năng lực cốt lõi của DeerFlow thông qua một giao diện sản phẩm có định hướng rõ ràng.
+
+Do đó, App hữu ích theo hai cách khác nhau:
+
+1. như một sản phẩm sẵn sàng chạy cho các đội ngũ muốn triển khai DeerFlow trực tiếp, và
+2. như một kiến trúc tham chiếu cho các đội ngũ muốn tự xây dựng ứng dụng của mình trên nền Harness.
+
+## Các thực hành tốt nhất được đóng gói trong App
+
+App là nơi các mẫu thiết kế được khuyến nghị của DeerFlow trở nên cụ thể.
+
+Nó phản ánh các thực hành tốt nhất cho:
+
+- cách người dùng tương tác với một lead agent,
+- cách các thread và artifact được tổ chức,
+- cách các năng lực runtime được đưa ra trong workflow sản phẩm,
+- cách hệ thống được cấu hình và vận hành, và
+- cách một bản triển khai DeerFlow tự lưu trữ (self-hosted) nên được cấu trúc.
+
+Vì vậy, khi nói App được xây dựng trên Harness, chúng tôi không chỉ có ý nói nó import runtime. Chúng tôi muốn nói nó đóng gói cách thức ưu tiên của DeerFlow để mang lại trải nghiệm Super Agent hoàn chỉnh từ đầu đến cuối.
+
+## Tự lưu trữ (Self-hosting) và triển khai
+
+Một đặc tính then chốt của DeerFlow App là khả năng **tự lưu trữ (self-hosted)**.
+
+Điều này rất quan trọng đối với các đội ngũ muốn kiểm soát hạ tầng, cách xử lý dữ liệu, cấu hình runtime và tích hợp với môi trường riêng của họ. App được thiết kế để bạn có thể chạy DeerFlow trong hạ tầng của mình thay vì coi nó như một dịch vụ đóng được lưu trữ bên ngoài.
+
+Nhờ vậy, DeerFlow rất thiết thực cho các công cụ nội bộ, workflow nhóm và các bản triển khai đặc thù theo tổ chức — nơi quyền kiểm soát và khả năng mở rộng quan trọng ngang với năng lực thuần túy của model.
+
+## Cách lựa chọn giữa hai lớp
+
+Quy tắc đơn giản nhất là:
+
+- Chọn **Harness** nếu bạn muốn tự xây dựng hệ thống agent của riêng mình.
+- Chọn **App** nếu bạn muốn dùng DeerFlow như một sản phẩm Super Agent hoàn chỉnh.
+- Dùng **cả hai** nếu bạn muốn bắt đầu từ App nhưng vẫn giữ quyền truy cập vào runtime bên dưới.
+
+Hai lớp này bổ trợ cho nhau. Harness cung cấp cho bạn agent runtime. App biến runtime đó thành một sản phẩm cụ thể với phần triển khai, vận hành và luồng người dùng đã được thiết kế sẵn.
+
+<Cards num={2}>
+  <Cards.Card title="DeerFlow Harness" href="/docs/harness" />
+  <Cards.Card title="DeerFlow App" href="/docs/application" />
+</Cards>
+
+## Một nền tảng, hai điểm khởi đầu
+
+DeerFlow không bị chia tách thành hai sản phẩm không liên quan. Đây là một hệ thống thống nhất với hai điểm tiếp cận.
+
+**Harness** là runtime cốt lõi dành cho lập trình viên.
+**App** là ứng dụng Super Agent theo chuẩn thực hành tốt nhất được xây dựng trên runtime đó.
+
+Nếu bạn muốn đi sâu vào bản thân runtime, hãy tiếp tục với [DeerFlow Harness](/docs/harness). Nếu bạn muốn chạy DeerFlow như một sản phẩm, hãy tiếp tục với [DeerFlow App](/docs/application).

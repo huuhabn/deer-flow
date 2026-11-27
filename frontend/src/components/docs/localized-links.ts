@@ -1,4 +1,4 @@
-export const SUPPORTED_DOC_LANGUAGES = ["en", "zh"] as const;
+export const SUPPORTED_DOC_LANGUAGES = ["en", "zh", "vi"] as const;
 export type DocsLang = (typeof SUPPORTED_DOC_LANGUAGES)[number];
 
 const SUPPORTED_DOC_LANGUAGE_SET = new Set<string>(SUPPORTED_DOC_LANGUAGES);
@@ -11,7 +11,7 @@ export function isSupportedDocsLang(
   return !!lang && SUPPORTED_DOC_LANGUAGE_SET.has(lang);
 }
 
-/** Docs MDX exists only for en/zh; UI locales like vi fall back to English. */
+/** Docs MDX exists for en/zh/vi; other UI locales fall back to English. */
 export function resolveDocsLang(lang: string | undefined): DocsLang {
   return isSupportedDocsLang(lang) ? lang : DEFAULT_DOCS_LANG;
 }

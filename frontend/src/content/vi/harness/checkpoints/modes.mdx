@@ -1,0 +1,90 @@
+---
+title: Chế độ kênh
+description: Hình dạng của checkpoint full và delta trên đĩa, cách mỗi đường dẫn đọc tái tạo trạng thái, hợp đồng dấu hiệu chế độ, cổng đóng an toàn (fail-closed gate), ánh xạ lỗi 409/503, bất biến xuyên tiến trình và các ký hiệu schema trạng thái mà mỗi chế độ biên dịch.
+---
+
+import { Callout } from "nextra/components";
+
+# Chế độ kênh
+
+`database.checkpoint_channel_mode` có hai giá trị. Chế độ quyết định cách kênh thông điệp được ghi và cách một thao tác đọc tái tạo nó. Nó bị đóng băng theo từng tiến trình, nên giá trị dùng để ghi một thread và giá trị mà tiến trình đọc đã đóng băng khi khởi động phải khớp nhau.
+
+## Hình dạng lưu trữ và đường dẫn đọc
+
+| | `full` | `delta` |
+| --- | --- | --- |
+| Nơi chứa danh sách thông điệp | Trong `channel_values` của mọi checkpoint | Trong các writes theo từng bước. Một bước không phải snapshot để kênh ngoài `channel_values`; một blob `_DeltaSnapshot` được lưu sau mỗi `snapshot_frequency` lần ghi |
+| Chi phí của một bước | Tuần tự hóa lại toàn bộ danh sách thành thêm một checkpoint được giữ lại | Nối thêm các writes của bước đó; cứ mỗi K lần ghi cũng lưu một `_DeltaSnapshot` toàn bộ danh sách (tổng giữ lại sau N lượt: O(N²) so với O(N²/K + N)) |
+| Kích hoạt snapshot | Không áp dụng — mọi bước đều là một payload đầy đủ | Số lần cập nhật đạt `snapshot_frequency`, hoặc số supersteps đạt giới hạn `DELTA_MAX_SUPERSTEPS_SINCE_SNAPSHOT` của LangGraph (5000) |
+| Đường dẫn đọc | Sử dụng trực tiếp các giá trị đã lưu | Hydrate các kênh; các delta channel vắng mặt trong `channel_values` được gộp vào một lần gọi saver duy nhất; sau đó `from_checkpoint(seed)` cộng với `replay_writes` |
+| Đọc checkpointer thô | Trả về giá trị đã lưu | Trả về một sentinel, không phải danh sách thông điệp |
+
+<Callout type="warning">
+  Các delta checkpoint không lưu `channel_values` đầy đủ — thao tác đọc saver thô chỉ thấy các sentinel — nên bên tiêu thụ phải đi
+  qua `CheckpointStateAccessor` thay vì gọi trực tiếp checkpointer. Accessor cũng
+  chèn lại dấu hiệu chế độ trên mỗi cấu hình được chuẩn bị, trên một bản sao của `configurable` và `metadata`, để các dict của bên gọi
+  không bị biến đổi.
+</Callout>
+
+Giới hạn supersteps là yếu tố giữ cho độ sâu chạy lại được giới hạn ngay cả đối với kênh ngừng nhận ghi nhận; tần suất là tham số bạn điều chỉnh. Xem [Tần suất Snapshot](/docs/harness/checkpoints/cadence) để biết sự đánh đổi và [Bộ nhớ đệm lịch sử](/docs/harness/checkpoints/history-cache) để biết chi phí tái tạo.
+
+## Hợp đồng dấu hiệu
+
+| Hằng số | Khóa và vị trí | Được ghi khi | Ý nghĩa |
+| --- | --- | --- | --- |
+| `CHECKPOINT_MODE_METADATA_KEY` | `deerflow_checkpoint_channel_mode` trong `config["metadata"]` | Chỉ `delta`, giá trị `"delta"` | Dấu hiệu chế độ được lưu trữ. Chế độ full xóa khóa này, nên **vắng mặt đồng nghĩa với full** và các checkpoint trước khi có tính năng không cần di chuyển |
+| `counters_since_delta_snapshot` | Khóa metadata riêng của LangGraph, một dict chứa `"messages"` | Được ghi bởi LangGraph | Phát hiện dự phòng: sự hiện diện của nó được coi là delta ngay cả khi dấu hiệu DeerFlow vắng mặt |
+| `INTERNAL_CHECKPOINT_MODE_KEY` | `__deerflow_checkpoint_channel_mode` trong `config["configurable"]` | Mọi request, cả hai chế độ | Chỉ dùng cho định tuyến nội bộ, được đặt bởi `inject_checkpoint_mode`. Nó không bao giờ là khóa metadata được lưu và không bao giờ đi ra đường truyền; giá trị do bên gọi cung cấp bị loại bỏ bởi trình dựng run-config của Gateway, bị bỏ qua ở lần đóng băng đầu tiên và bị từ chối khi tiến trình đã đóng băng |
+
+Tần suất snapshot cố ý **không** được đóng dấu vào metadata của checkpoint, đó là lý do hợp đồng dấu hiệu không bị ảnh hưởng bởi giá trị tần suất:
+
+> It is deliberately NOT stamped into checkpoint metadata: the mode marker contract (absence = full) and the full -> delta migration semantics are unchanged by the frequency value.
+
+## Cổng đóng an toàn (fail-closed gate)
+
+Cổng chạy ở cả hai phía của một truy cập, và nó bất đối xứng: một tiến trình chế độ delta đọc các checkpoint full cũ một cách trong suốt, trong khi một tiến trình chế độ full từ chối một delta thread thay vì âm thầm tái tạo trạng thái rỗng.
+
+| Cổng | Chạy trên | Hành vi |
+| --- | --- | --- |
+| `raise_if_snapshot_incompatible(snapshot, mode)` | Các lần đọc đã tái tạo (`get_state`, `get_state_history`) | Ném lỗi trên `StateSnapshot` đã tái tạo; một lần fetch checkpoint, không thêm round-trip |
+| `raise_if_checkpoint_tuple_incompatible(tuple, mode)` | Các lần đọc chỉ lấy metadata (`get_metadata`, `aget_metadata`) | Giữ cổng mà không tái tạo bất cứ thứ gì |
+| `ensure_checkpoint_mode_compatible(checkpointer, config, mode)` / `aensure_checkpoint_mode_compatible(...)` | Trước một thao tác ghi | Đóng an toàn trước khi ghi nhận được lưu — một ghi nhận không thể hoàn tác. Cả hai trả về ngay lập tức khi chế độ tiến trình là `delta` |
+
+Một truy cập bị từ chối sẽ ném ra `CheckpointModeMismatchError` với thông báo `Thread requires delta mode; materialize and convert its checkpoints before using full mode.` Chuỗi tương tự được lặp lại trong trình truy cập đọc chế độ full bị suy giảm, để thông báo vẫn tồn tại ngay cả khi agent factory bị hỏng.
+
+## Ánh xạ lỗi HTTP
+
+| Lỗi | Trạng thái | `detail` | Ý nghĩa |
+| --- | --- | --- | --- |
+| `CheckpointModeMismatchError` | 409 | `Thread <thread_id>: Thread requires delta mode; materialize and convert its checkpoints before using full mode.` | Các checkpoint đã lưu của thread xung đột với chế độ đã đóng băng của tiến trình |
+| `CheckpointModeReconfigurationError` | 503 | `checkpoint_channel_mode is restart-required and cannot change in a running process` (hoặc cặp tương ứng `checkpoint_delta.snapshot_frequency`) | Bản thân tiến trình đang ở giữa quá trình chuyển đổi chế độ, nên request tạm thời không thể phục vụ |
+
+Router ghi nhận lý do cho sự phân tách này:
+
+> A mismatch means the thread's persisted checkpoints conflict with the process's frozen mode (operator-actionable, 409); a reconfiguration means the process itself is mid mode-flip (transient, 503).
+
+Chỉ router của threads mới ánh xạ hai lỗi này; các route tạo run đưa ra cùng văn bản không khớp một cách bất đồng bộ trong bản ghi chạy hoặc khung `error` của SSE — ngoại trừ khi luồng run-event của thread rỗng và checkpoint head của nó phải được tái tạo trước khi tiếp nhận, khi đó lần đọc khởi tạo biến sự không khớp thành một lỗi `500` thuần túy. Nửa `503` của ánh xạ mang tính phòng thủ: các lỗi tái cấu hình được ném ra khi dựng graph (khởi động Gateway, `make_lead_agent`, `DeerFlowClient.__init__`) và không có route state, history hay thread nào dựng agent, nên người vận hành chỉnh sửa `config.yaml` mà không khởi động lại sẽ thấy một lần chạy thất bại thay vì `503`. Xem [Khả năng quan sát](/docs/harness/checkpoints/observability) và [Khắc phục sự cố](/docs/harness/checkpoints/troubleshooting).
+
+## Bất biến xuyên tiến trình
+
+- Chế độ được biên dịch vào bảng kênh của mỗi graph, không lưu theo từng checkpoint, nên nó phải khớp nhau ở **mọi** tiến trình dùng chung một cơ sở dữ liệu checkpoint.
+- Tần suất cũng phải khớp nhau, nhưng nó không được đóng dấu, nên sự sai lệch theo từng checkpoint là không thể phát hiện: không có bất kỳ so sánh tần suất nào lúc chạy. Việc thực thi chỉ đóng an toàn ở cấp chế độ, bằng sự hiện diện hay vắng mặt của dấu hiệu. Hãy coi các tệp `config.yaml` giống hệt nhau là một yêu cầu triển khai, không phải gợi ý.
+- Việc đóng băng là toàn cục theo module trên mỗi tiến trình OS. Mỗi tiến trình tự đóng băng độc lập từ cấu hình khởi động của riêng nó, nên không có gì trong runtime tự động hòa giải một tiến trình bị lệch cho bạn.
+
+## Schema trạng thái
+
+Chế độ chọn schema trạng thái đã biên dịch và điều chỉnh các kênh do middleware đóng góp cho phù hợp.
+
+| Ký hiệu | Module | Vai trò |
+| --- | --- | --- |
+| `ThreadState` | `deerflow.agents.thread_state` | Schema trạng thái chế độ full |
+| `DeltaThreadState` | `deerflow.agents.thread_state` | Schema delta ở tần suất mặc định; tên được giữ nguyên chỉ khi tần suất là mặc định |
+| `delta_messages_field(snapshot_frequency=…)` | `deerflow.agents.thread_state` | Dựng `Annotated[list[AnyMessage], DeltaChannel(merge_message_writes, snapshot_frequency=…)]` |
+| `DELTA_MESSAGES_FIELD` | `deerflow.agents.thread_state` | Trường delta cấp module ở tần suất mặc định |
+| `merge_message_writes(state, writes)` | `deerflow.agents.thread_state` | Delta reducer tương đương `add_messages` trong thời gian tuyến tính |
+| `get_thread_state_schema(mode, snapshot_frequency=None)` | `deerflow.agents.thread_state` | Trả về `ThreadState` cho các chế độ không phải delta và trả về schema delta được cache trong trường hợp ngược lại; các tần suất không mặc định nhận một schema riêng theo tần suất được cache |
+| `adapt_state_schema_for_mode(schema, mode, snapshot_frequency=None)` | `deerflow.agents.thread_state` | Điều chỉnh một schema trạng thái cho chế độ, để các kênh middleware biên dịch đúng kiểu kênh |
+| `normalize_middleware_state_schemas(middleware, mode, snapshot_frequency=None)` | `deerflow.agents.thread_state` | Trả về danh sách middleware với các bản sao `state_schema` đã được điều chỉnh |
+| `THREAD_STATE_REDUCER_FIELDS` | `deerflow.agents.thread_state` | Các kênh reducer, bao gồm `messages`; dùng để quyết định kênh nào cần bọc `Overwrite` cho một ghi nhận kiểu thay thế |
+
+Bảng khóa đầy đủ, các hằng số còn lại và các bài kiểm tra cốt lõi nằm trong [Tài liệu tham khảo](/docs/harness/checkpoints/reference).

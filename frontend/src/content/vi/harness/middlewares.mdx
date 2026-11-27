@@ -1,0 +1,274 @@
+---
+title: Middlewares
+description: Mỗi khi Lead Agent gọi LLM, nó chạy qua một chuỗi middleware trước và sau khi gọi mô hình. Middleware có thể đọc và sửa đổi trạng thái của agent, chèn nội dung vào system prompt, chặn các lệnh gọi công cụ và phản ứng với đầu ra của mô hình.
+---
+
+import { Callout } from "nextra/components";
+
+# Middlewares
+
+<Callout type="info" emoji="🔌">
+  Middleware bọc quanh mọi lượt LLM trong Lead Agent. Chúng là điểm mở rộng
+  chính để bổ sung các hành vi xuyên suốt như bộ nhớ, tóm tắt, làm rõ thông tin
+  và theo dõi token.
+</Callout>
+
+Mỗi khi Lead Agent gọi LLM, nó chạy qua một **chuỗi middleware** trước và sau khi gọi mô hình. Middleware có thể đọc và sửa đổi trạng thái của agent, chèn nội dung vào system prompt, chặn các lệnh gọi công cụ và phản ứng với đầu ra của mô hình.
+
+Thiết kế này giữ cho phần lõi của agent đơn giản và ổn định trong khi cho phép xếp lớp các hành vi phong phú, có thể kết hợp linh hoạt.
+
+<Callout type="info">
+  Mỗi subagent chạy vòng lặp agent riêng và có chuỗi middleware riêng. Các bộ
+  bảo vệ phát hiện vòng lặp, ngân sách token và tóm tắt bên dưới được phản chiếu
+  trên chuỗi của subagent (#3875); các middleware đặc thù khác của Lead Agent
+  như bộ nhớ, tạo tiêu đề và làm rõ thông tin không chạy ở đó. Xem{" "}
+  [Subagents → Cơ chế bảo vệ chống mất kiểm soát](/docs/harness/subagents/limits#runaway-guards).
+</Callout>
+
+## Cách chuỗi hoạt động
+
+Chuỗi middleware được xây dựng một lần cho mỗi lần gọi agent, dựa trên cấu hình hiện tại và các tham số yêu cầu. Các middleware chạy theo một thứ tự xác định:
+
+1. Các middleware runtime (`InputSanitizationMiddleware` để làm sạch đầu vào → `ToolOutputBudgetMiddleware` để cắt bớt theo ngân sách đầu ra → `ToolResultSanitizationMiddleware` để làm sạch kết quả công cụ, sau đó là dữ liệu thread, tệp tải lên, sandbox, vá các lệnh gọi công cụ treo và xử lý lỗi LLM; biên nhận công cụ (nếu bật), ủy quyền/rào chắn (nếu bật), kiểm toán sandbox, đọc-trước-khi-ghi (nếu bật), tiến độ công cụ (nếu bật) và xử lý lỗi công cụ theo sau)
+2. `DynamicContextMiddleware` — ngày hiện tại và ngữ cảnh bộ nhớ tùy chọn
+3. `SkillActivationMiddleware` — kích hoạt kỹ năng bằng dấu gạch chéo (slash-skill)
+4. `DurableContextMiddleware` — ghi lại bản tóm tắt bền vững, trạng thái ủy quyền và tham chiếu kỹ năng
+5. `SummarizationMiddleware` — nén ngữ cảnh (nếu bật)
+6. `TodoMiddleware` — quản lý danh sách tác vụ (chỉ ở chế độ lập kế hoạch)
+7. `TokenUsageMiddleware` — theo dõi token (nếu bật)
+8. `TitleMiddleware` — tự động tạo tiêu đề thread
+9. `MemoryMiddleware` — chèn bộ nhớ xuyên phiên và đưa vào hàng đợi cập nhật
+10. `ViewImageMiddleware` — chèn chi tiết hình ảnh (nếu mô hình hỗ trợ thị giác)
+11. `DeferredToolFilterMiddleware` — ẩn schema của các công cụ trì hoãn (nếu bật tìm kiếm công cụ)
+12. `SystemMessageCoalescingMiddleware` — gộp các system message hướng về phía provider
+13. `LoopDetectionMiddleware` — ngắt các vòng lặp gọi công cụ lặp đi lặp lại
+14. `SubagentLimitMiddleware` — giới hạn số lệnh gọi subagent song song (nếu bật subagent)
+15. `TokenBudgetMiddleware` — thực thi ngân sách token cho mỗi lượt chạy (nếu bật)
+16. Các custom middleware (nếu có)
+17. Các extension middleware đã cấu hình (nếu có)
+18. `TerminalResponseMiddleware` — thử lại một lần nếu phản hồi cuối cùng bị rỗng
+19. `ModelLengthFinishReasonMiddleware` — ghi nhận hoàn tất bị giới hạn bởi độ dài
+20. `SafetyFinishReasonMiddleware` — chặn thực thi công cụ sau các phản hồi bị ngắt do an toàn (nếu bật)
+21. `ClarificationMiddleware` — chặn các yêu cầu làm rõ thông tin (luôn chạy cuối cùng)
+
+Thứ tự này rất quan trọng. Việc ghi nhận ngữ cảnh bền vững chạy trước khi tóm tắt để các lượt điều phối tác vụ ủy quyền, kết quả ủy quyền cuối cùng và các tham chiếu kỹ năng đã tải vẫn tồn tại sau khi nén. Clarification luôn chạy cuối cùng để có thể chặn lại sau khi tất cả các middleware khác đã thực hiện lượt của mình.
+
+## Tài liệu tham chiếu middleware
+
+### ClarificationMiddleware
+
+Chặn các lệnh gọi công cụ làm rõ thông tin và chuyển đổi chúng thành các yêu cầu phù hợp hiển thị cho người dùng để hỏi thêm thông tin. Khi mô hình quyết định cần hỏi người dùng điều gì đó trước khi tiếp tục, middleware này sẽ đưa yêu cầu đó lên bề mặt.
+
+**Cấu hình**: được điều khiển bởi các thiết lập `guardrails.clarification`.
+
+---
+
+### LoopDetectionMiddleware
+
+Phát hiện khi agent thực hiện cùng một lệnh gọi công cụ lặp đi lặp lại mà không tạo ra tiến triển. Khi phát hiện vòng lặp, middleware can thiệp để phá vỡ chu kỳ và ngăn agent đốt lượt chạy vô tận.
+
+Các can thiệp cảnh báo được đưa vào hàng đợi theo từng thread và lượt chạy, sau đó được rút ra ở lần gọi mô hình tiếp theo dưới dạng một `HumanMessage(name="loop_warning")` ẩn duy nhất gắn sau các kết quả công cụ hiện có. Cách này giữ cho việc ghép cặp tool-call của provider luôn hợp lệ. Các hook bắt đầu/kết thúc lượt chạy sẽ xóa các cảnh báo cũ hoặc chưa được gửi, và các điểm dừng cứng vẫn tước bỏ các lệnh gọi công cụ trước khi ép buộc trả về phản hồi văn bản cuối cùng.
+
+Middleware này cũng được gắn vào chuỗi subagent, nơi chỉ heuristic phát hiện vòng lặp công cụ có thể kích hoạt (subagent không cho phép dùng `task`), nên một vòng lặp subagent suy thoái cũng bị ngắt theo cách tương tự.
+
+**Cấu hình**: tích hợp sẵn, không cần cấu hình người dùng.
+
+---
+
+### MemoryMiddleware
+
+Đọc các dữ kiện bộ nhớ đã lưu ở đầu mỗi cuộc hội thoại và chèn chúng vào system prompt. Sau khi cuộc hội thoại kết thúc, đưa một bản cập nhật nền vào hàng đợi để tích hợp mọi thông tin mới vào kho bộ nhớ.
+
+**Cấu hình**: xem trang [Bộ nhớ (Memory)](/docs/harness/memory) và mục `memory:` trong `config.yaml`.
+
+```yaml
+memory:
+  enabled: true
+  injection_enabled: true
+  max_injection_tokens: 2000
+  debounce_seconds: 30
+```
+
+---
+
+### SubagentLimitMiddleware
+
+Giới hạn cả số lượng lệnh gọi tác vụ subagent song song trong một lượt lẫn tổng số lần ủy quyền subagent trong một lượt chạy của lead agent. Điều này ngăn agent sinh ra các lô không giới hạn qua nhiều điểm kiểm tra lập kế hoạch lặp lại.
+
+**Cấu hình**: `subagent_enabled`, `max_concurrent_subagents` và `max_total_subagents` tùy chọn trong cấu hình theo yêu cầu. Mức trần tổng số quay về `subagents.max_total_per_run` trong `config.yaml`.
+
+---
+
+### TitleMiddleware
+
+Tự động tạo tiêu đề cho thread sau lượt trao đổi đầu tiên. Mặc định, tiêu đề là một cơ chế dự phòng cục bộ nhanh được rút ra từ tin nhắn đầu tiên của người dùng. Chỉ đặt `title.model_name` khi bạn muốn dùng luồng tạo tiêu đề bằng LLM tùy chọn.
+
+**Cấu hình**: mục `title:` trong `config.yaml`.
+
+```yaml
+title:
+  enabled: true
+  max_words: 6
+  max_chars: 60
+  model_name: null # local fallback; set a model name to use LLM title generation
+```
+
+---
+
+### TodoMiddleware
+
+Khi chế độ lập kế hoạch đang bật, duy trì một danh sách tác vụ có cấu trúc hiển thị cho người dùng. Agent sử dụng công cụ `write_todos` để cập nhật tác vụ tại các cột mốc quan trọng. Các trạng thái gồm `pending`, `in_progress`, `completed`, `blocked` và `waiting`; chỉ công việc đã hoàn thành trọn vẹn và được xác minh mới mang trạng thái `completed`.
+
+**Kích hoạt**: tự động bật khi `is_plan_mode: true` được đặt trong cấu hình yêu cầu. Không cần mục nào trong `config.yaml`.
+
+---
+
+### TokenUsageMiddleware
+
+Theo dõi lượng tiêu thụ token LLM trên mỗi lần gọi mô hình và ghi log ở mức `info`. Hữu ích để giám sát chi phí và hiểu token đang đi đâu trong các tác vụ dài.
+
+**Cấu hình**: mục `token_usage:` trong `config.yaml`.
+
+```yaml
+token_usage:
+  enabled: true
+```
+
+---
+
+### SandboxAuditMiddleware
+
+Kiểm toán các thao tác sandbox được thực hiện trong quá trình thực thi của agent. Cung cấp bản ghi về những tệp nào đã được đọc, ghi và những lệnh nào đã được chạy.
+
+**Cấu hình**: middleware runtime tích hợp sẵn, luôn hoạt động khi có sandbox.
+
+---
+
+### DurableContextMiddleware
+
+Ghi lại các dữ kiện runtime sống lâu vào các kênh trạng thái thread tường minh trước khi quá trình tóm tắt nén transcript thô. Nó lưu các bản tóm tắt đã nén, trạng thái/kết quả tác vụ ủy quyền và các tham chiếu `SKILL.md` đã tải, sau đó chiếu chúng vào các lần gọi mô hình sau này dưới dạng dữ liệu ngữ cảnh bền vững ẩn.
+
+Backend đóng dấu metadata có cấu trúc và giới hạn cho kết quả tác vụ và lượt đọc kỹ năng trước khi ghi nhận ngữ cảnh bền vững. Thẻ tác vụ ở frontend đọc các trường trạng thái/kết quả tác vụ có cấu trúc; văn bản kết quả tác vụ vẫn là nội dung hiển thị và không bị phân tích như giao thức truyền tải.
+
+**Cấu hình**: tích hợp sẵn. `summarization.skill_file_read_tool_names` kiểm soát các công cụ đọc nào được tính là lượt đọc tham chiếu kỹ năng; đặt thành `[]` để tắt việc ghi nhận tham chiếu kỹ năng bền vững.
+
+---
+
+### SummarizationMiddleware
+
+Khi cuộc hội thoại trở nên dài, tóm tắt các tin nhắn cũ hơn để giảm kích thước ngữ cảnh. Bản tóm tắt được tạo ra được lưu trong trạng thái thread và chiếu vào các lần gọi mô hình sau này dưới dạng dữ liệu ngữ cảnh bền vững ẩn, bảo toàn ý nghĩa mà không giữ lại các tin nhắn gốc trong transcript đang hoạt động.
+
+Cùng một middleware này và cùng công tắc `summarization.enabled` cũng nén transcript của subagent, nên một cấu hình duy nhất bao phủ cả chuỗi Lead Agent lẫn chuỗi subagent (#3875).
+
+**Cấu hình**: mục `summarization:` trong `config.yaml`. Xem cấu hình chi tiết bên dưới.
+
+---
+
+### ViewImageMiddleware
+
+Khi mô hình hiện tại hỗ trợ thị giác (`supports_vision: true`), middleware này chặn các lệnh gọi công cụ `view_image` và chèn trực tiếp nội dung hình ảnh vào ngữ cảnh của mô hình để có thể phân tích.
+
+**Kích hoạt**: tự động bật khi mô hình được phân giải có `supports_vision: true`.
+
+---
+
+### DeferredToolFilterMiddleware
+
+Khi tính năng tìm kiếm công cụ được bật, middleware này ẩn schema của các công cụ trì hoãn khỏi ngữ cảnh của mô hình. Các công cụ được khám phá lười qua công cụ `tool_search` thay vì liệt kê trước toàn bộ, giúp giảm mức sử dụng ngữ cảnh.
+
+**Cấu hình**: `tool_search.enabled: true` trong `config.yaml`.
+
+Đối với `create_deerflow_agent`, một neo `@Next` hoặc `@Prev` phải nêu tên một middleware mà chuỗi nhỏ hơn này thực sự có chứa; nếu không, các neo từ danh sách middleware đầy đủ sẽ không phân giải được.
+
+## Cấu hình tóm tắt (Summarization)
+
+`SummarizationMiddleware` là một trong những middleware có tác động lớn nhất đối với các tác vụ dài hạn. Dưới đây là tài liệu tham chiếu cấu hình đầy đủ:
+
+```yaml
+summarization:
+  enabled: true
+
+  # Model to use for summarization (null = use default model)
+  # A lightweight model like gpt-4o-mini is recommended to reduce cost.
+  model_name: null
+
+  # Trigger conditions — summarization runs when ANY threshold is met
+  trigger:
+    - type: tokens # trigger when context exceeds N tokens
+      value: 32000
+    # - type: messages  # trigger when there are more than N messages
+    #   value: 50
+    # - type: fraction  # trigger when context exceeds X% of model max
+    #   value: 0.8
+
+  # How much recent history to keep after summarization
+  keep:
+    type: messages
+    value: 10 # keep the 10 most recent messages
+    # Alternative: keep by tokens
+    # type: tokens
+    # value: 3000
+
+  # Maximum tokens to trim when preparing messages for the summarizer
+  trim_tokens_to_summarize: 15564
+
+  # Custom summary prompt (null = use DeerFlow's built-in prompt)
+  summary_prompt: null
+```
+
+**Các loại điều kiện kích hoạt (Trigger types)**:
+
+- `tokens`: kích hoạt khi tổng số token trong cuộc hội thoại vượt quá `value`.
+- `messages`: kích hoạt khi số lượng tin nhắn vượt quá `value`.
+- `fraction`: kích hoạt khi ngữ cảnh đạt tỷ lệ `value` trên giới hạn token đầu vào tối đa của mô hình.
+
+Có thể liệt kê nhiều điều kiện kích hoạt; quá trình tóm tắt chạy khi **bất kỳ** điều kiện nào được đáp ứng.
+
+**Các loại giữ lại (Keep types)**:
+
+- `messages`: giữ lại `value` tin nhắn gần nhất sau khi tóm tắt.
+- `tokens`: giữ lại tối đa `value` token lịch sử gần đây.
+- `fraction`: giữ lại tối đa tỷ lệ `value` trên giới hạn token đầu vào tối đa của mô hình.
+
+## Viết một custom middleware
+
+Các custom middleware có thể được đưa vào chuỗi cho những trường hợp sử dụng chuyên biệt. Một middleware phải triển khai giao diện `AgentMiddleware` từ `langchain.agents.middleware`.
+
+Cấu trúc cơ bản là:
+
+```python
+from langchain.agents import AgentState
+from langchain.agents.middleware import AgentMiddleware
+from langgraph.runtime import Runtime
+
+class MyMiddleware(AgentMiddleware[AgentState]):
+    def before_model(self, state: AgentState, runtime: Runtime) -> dict | None:
+        print(f"Model input contains {len(state.get('messages', []))} messages")
+        return None
+
+    def after_model(self, state: AgentState, runtime: Runtime) -> dict | None:
+        messages = state.get("messages", [])
+        last_message = messages[-1] if messages else None
+        print(f"Last message type: {type(last_message).__name__ if last_message else 'none'}")
+        return None
+```
+
+Các hook vòng đời có thể trả về một dictionary chứa các cập nhật trạng thái để LangChain gộp vào trạng thái agent, hoặc trả về `None` khi chúng chỉ quan sát trạng thái.
+
+Đối với các bản triển khai do người vận hành quản lý, hãy đăng ký lớp bằng đường dẫn import. Một chuỗi ký tự sẽ gọi hàm tạo không tham số; `{class, kwargs}` truyền các tham số vào hàm tạo. Các giá trị `kwargs` phải thuộc kiểu JSON (object, array, string, number, boolean hoặc null); ngày tháng và dấu thời gian YAML được ép kiểu thành chuỗi ISO để khớp với JSON:
+
+```yaml
+extensions:
+  middlewares:
+    - my_company.deerflow_middlewares:MyMiddleware
+    - class: my_company.deerflow_middlewares:MyMiddleware
+      apply_to: lead
+      kwargs:
+        max_tool_calls: 5
+```
+
+Trường `apply_to` tùy chọn trên các mục dạng object chấp nhận `both` (mặc định), `lead` hoặc `subagent`. Các mục dạng chuỗi và object không có trường này giữ nguyên cả hai chuỗi. Giá trị không hợp lệ sẽ khiến kiểm tra cấu hình thất bại. Host chọn chuỗi trước khi import hoặc khởi tạo một middleware, nên mục bị loại trừ không gây tác dụng phụ import/constructor trong chuỗi đó. Các mục được chọn giữ nguyên thứ tự tương đối. Tùy chọn này chỉ chọn đường dẫn cấu hình khe cố định; các extension đóng gói vẫn giữ các API phạm vi và vị trí hiện có.
+
+Middleware đã cấu hình chạy sau middleware tích hợp sẵn và các bộ bảo vệ vòng lặp/token tùy chọn. Trên pipeline của lead agent, nó chạy trước phần đuôi terminal-response, model-length, safety và clarification; subagent không có giai đoạn terminal-response hay clarification, nên middleware đã cấu hình được theo sau bởi bộ bảo vệ model-length, bộ bảo vệ safety tùy chọn, `DurableContextMiddleware`, `SummarizationMiddleware` tùy chọn, rồi `SubagentDateContextMiddleware` và `SystemMessageCoalescingMiddleware`. Hãy coi các đường dẫn middleware là cấu hình tin cậy vì việc tải chúng sẽ thực thi mã Python. Bên gọi nhúng thay vào đó có thể dùng `DeerFlowClient(middlewares=[...])`, vốn xây dựng chuỗi lead-agent đầy đủ và đặt middleware trước phần đuôi terminal-response, model-length, safety và clarification của nó. `create_deerflow_agent(extra_middleware=[...])` thay vào đó xây dựng một chuỗi lead-agent nhỏ hơn dựa trên tính năng; các phần bổ sung không có neo được đặt ngay trước `ClarificationMiddleware` (các phần bổ sung có neo tuân theo vị trí `@Next`/`@Prev` của chúng). Cả hai API đều không chuyển tiếp middleware sang subagent.
+
+Chọn đường dẫn đăng ký theo quyền sở hữu và vị trí đặt. Danh sách `extensions.middlewares` khe cố định (không bị loại bỏ) được chấp nhận trong `config.yaml` và `extensions_config.json` (`config.yaml` thắng) và áp dụng cho cả pipeline lead lẫn subagent theo mặc định. Các extension đóng gói được đăng ký qua danh sách `plugins:` cấp cao nhất sẽ đóng góp middleware tại các điểm mở rộng ngữ nghĩa. Mã của người đóng góp cần đấu nối cố định chỉ dành cho lead theo lập trình có thể dùng `build_middlewares(..., custom_middlewares=[MyMiddleware()])`.

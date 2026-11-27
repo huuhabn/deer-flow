@@ -1,0 +1,244 @@
+---
+title: Hướng dẫn triển khai
+description: "Hướng dẫn này bao gồm tất cả các phương thức triển khai được hỗ trợ cho DeerFlow App: phát triển cục bộ, Docker Compose và production với sandbox được quản lý bởi Kubernetes."
+---
+
+import { Callout, Steps, Tabs } from "nextra/components";
+
+# Hướng dẫn triển khai
+
+Hướng dẫn này bao gồm tất cả các phương thức triển khai được hỗ trợ cho DeerFlow App: phát triển cục bộ, Docker Compose và production với sandbox được quản lý bởi Kubernetes.
+
+## Triển khai phát triển cục bộ
+
+Quy trình cục bộ là cách nhanh nhất để chạy DeerFlow. Tất cả các dịch vụ chạy dưới dạng tiến trình gốc (native process) trên máy của bạn.
+
+<Tabs items={["Khởi động", "Dừng", "Log"]}>
+  <Tabs.Tab>
+```bash
+make dev
+```
+
+Các dịch vụ được khởi động:
+
+| Dịch vụ     | Cổng | Mô tả                                    |
+| ----------- | ---- | ---------------------------------------- |
+| Gateway API | 8001 | Backend FastAPI + agent runtime nhúng sẵn |
+| Frontend    | 3000 | Giao diện Next.js                        |
+| nginx       | 2026 | Reverse proxy hợp nhất                   |
+
+Mở workspace tại [http://localhost:2026/workspace](http://localhost:2026/workspace).
+Nếu bạn thấy trang chủ DeerFlow tại `http://localhost:2026`, hãy truy cập `/workspace`
+để vào ứng dụng.
+
+  </Tabs.Tab>
+  <Tabs.Tab>
+```bash
+make stop
+```
+
+Dừng tất cả các dịch vụ. An toàn để chạy ngay cả khi một dịch vụ không đang chạy.
+
+  </Tabs.Tab>
+  <Tabs.Tab>
+```
+logs/gateway.log     # Log của API gateway và agent runtime
+logs/frontend.log    # Log của Next.js dev server
+logs/nginx.log       # Log truy cập/lỗi của nginx
+```
+
+Theo dõi log theo thời gian thực:
+
+```bash
+tail -f logs/gateway.log
+```
+
+  </Tabs.Tab>
+</Tabs>
+
+## Triển khai bằng Docker Compose
+
+Docker Compose chạy tất cả các dịch vụ trong container. Hãy sử dụng cách này cho môi trường cục bộ giống production hơn hoặc cho môi trường làm việc nhóm.
+
+### Yêu cầu tiên quyết
+
+- Docker (hoặc Docker Desktop / OrbStack trên macOS)
+- Một tệp `config.yaml` đã được cấu hình tại thư mục gốc của repo
+
+### Compose cho môi trường phát triển
+
+```bash
+# Thiết lập đường dẫn tuyệt đối tới thư mục gốc repo deer-flow của bạn
+export DEER_FLOW_ROOT=/path/to/deer-flow
+
+docker compose -f docker/docker-compose-dev.yaml up --build
+```
+
+Các dịch vụ: nginx, frontend, gateway và tùy chọn provisioner (cho các sandbox được quản lý bởi K8s).
+
+Mở workspace tại [http://localhost:2026/workspace](http://localhost:2026/workspace).
+Nếu bạn thấy trang chủ DeerFlow tại `http://localhost:2026`, hãy truy cập `/workspace`
+để vào ứng dụng. Hoàn tất thiết lập ban đầu tại `/setup` hoặc đăng nhập nếu được yêu cầu.
+
+### Biến môi trường
+
+Tạo một tệp `.env` ở thư mục gốc của repo để lưu các secret và cấu hình runtime:
+
+```bash
+# .env
+OPENAI_API_KEY=sk-...
+DEER_FLOW_ROOT=/absolute/path/to/deer-flow
+BETTER_AUTH_SECRET=your-secret-here-min-32-chars
+```
+
+Các tệp `docker-compose*.yaml` có chứa chỉ thị `env_file: ../.env` để tự động nạp tệp này.
+
+<Callout type="warning">
+  Luôn đặt <code>BETTER_AUTH_SECRET</code> thành một chuỗi ngẫu nhiên mạnh trước
+  khi triển khai. Nếu không có biến này, quá trình build frontend sẽ dùng giá
+  trị mặc định vốn đã được công khai.
+</Callout>
+
+### Lưu trữ dữ liệu bền vững
+
+Dữ liệu thread được lưu trong `backend/.deer-flow/threads/`. Trong các bản triển khai Docker, thư mục này được bind-mount vào container gateway.
+
+Để tránh mất dữ liệu khi container được tạo lại:
+
+1. Đặt `DEER_FLOW_ROOT` thành đường dẫn tuyệt đối của thư mục gốc repo (hoặc một đường dẫn ổn định trên máy chủ).
+2. Xác minh các thư mục `threads/` và `skills/` được mount đúng cách.
+
+Đối với môi trường production, hãy sử dụng named volume hoặc Persistent Volume Claim (PVC) thay vì bind-mount trên host.
+
+## Lưu ý khi triển khai Production
+
+### Lựa chọn chế độ Sandbox
+
+| Sandbox                                | Trường hợp sử dụng                                                    |
+| -------------------------------------- | --------------------------------------------------------------------- |
+| `LocalSandboxProvider`                 | Một người dùng, quy trình làm việc cục bộ đáng tin cậy                |
+| `AioSandboxProvider` (Docker)          | Nhiều người dùng, yêu cầu mức độ cô lập trung bình                    |
+| `E2BSandboxProvider` (e2b cloud)       | Hosted/serverless, không cần vận hành Docker/K8s, có sẵn Jupyter tức thì |
+| `AioSandboxProvider` + K8s Provisioner | Production, cô lập mạnh, nhiều người dùng                             |
+
+Đối với bất kỳ triển khai nào có nhiều hơn một người dùng đồng thời, hãy sử dụng sandbox dựa trên container để ngăn người dùng can thiệp vào môi trường thực thi của nhau.
+
+### Cơ sở dữ liệu backend
+
+SQLite thuận tiện cho phát triển cục bộ và triển khai cho một người dùng, nhưng không phải là backend cho production có nhiều người dùng đồng thời.
+
+Ở chế độ SQLite, DeerFlow lưu dữ liệu checkpoint của LangGraph và dữ liệu ứng dụng trong một tệp `deerflow.db` duy nhất. Chế độ WAL cho phép đọc đồng thời, nhưng SQLite vẫn chỉ cho phép một tiến trình ghi tại một thời điểm. Khi nhiều người dùng chạy agent cùng lúc, các thao tác ghi checkpoint và ghi dữ liệu ứng dụng có thể tranh chấp cùng một tệp và gây ra lỗi `sqlite3.OperationalError: database is locked`.
+
+Đối với production hoặc bất kỳ triển khai nhiều người dùng nào, hãy sử dụng Postgres:
+
+```bash
+# .env
+DATABASE_URL=postgresql://user:password@postgres:5432/deerflow
+UV_EXTRAS=postgres
+```
+
+```yaml
+# config.yaml
+database:
+  backend: postgres
+  postgres_url: $DATABASE_URL
+
+run_events:
+  backend: db
+```
+
+Chỉ nên dùng SQLite cho môi trường cục bộ, một node duy nhất hoặc các môi trường đánh giá ngắn hạn.
+
+### Chạy nhiều hơn một Gateway replica
+
+Helm chart mặc định cấu hình `gateway.replicas: 1`. Việc tăng số lượng replica được hỗ trợ cho đường dẫn web và API khi mọi replica dùng chung Postgres và Redis. `config` mặc định của chart đã thiết lập sẵn những gì cổng kiểm tra khởi động (startup gate) của Gateway yêu cầu:
+
+- `database.backend: postgres`, với mục `checkpointer` trỏ tới cùng cơ sở dữ liệu
+- `run_events.backend: db`, để lịch sử tin nhắn và biên nhận gửi (delivery receipt) được chia sẻ
+- `run_ownership.heartbeat_enabled: true`, để Pod mới khởi động chỉ thu hồi lại các lượt chạy mà owner thực sự đã ngừng hoạt động
+- `stream_bridge.type: redis`, để các luồng SSE và việc kết nối lại hoạt động từ bất kỳ Pod nào (quyền sở hữu sandbox được suy luận từ đây)
+
+Chart sẽ export `DEER_FLOW_MULTI_INSTANCE=true` khi `gateway.replicas > 1`, và Gateway sẽ từ chối khởi động nếu thiếu bất kỳ thành phần nào trong số này. Nếu bạn scale bằng `kubectl scale` hoặc HPA thay vì `gateway.replicas`, hãy đặt `gateway.multiInstance: true` trước để khai báo, PodDisruptionBudget và `AUTH_JWT_SECRET` dùng chung bắt buộc không bị giữ nguyên cấu hình đơn replica (nếu không PodDisruptionBudget sẽ chặn việc drain node của Pod đơn lẻ cho đến khi scale-up hoàn tất; có thể tắt bằng `gateway.podDisruptionBudget.enabled: false` trong khoảng thời gian chuyển tiếp nếu cần). Trên các cluster nhiều node, hãy đặt thêm `persistence.home.accessMode: ReadWriteMany` (tệp tải lên, đầu ra, memory và `extensions_config.json` nằm trên volume đó; các thay đổi MCP và skill thực hiện qua một Pod sẽ hiển thị với các Pod khác ở request tiếp theo) và `agent_storage.backend: db` để các custom agent hiển thị trên mọi Pod.
+
+Các kênh IM hoạt động trên nhiều replica thông qua `channels.leader_lease` trong `config` (mặc định `auto`): một Pod giữ kết nối của từng nền tảng, và khi Pod đó chết, một Pod khác sẽ tiếp quản trong vòng `lease_seconds + grace_seconds` cộng thêm một chu kỳ gia hạn (mặc định 50 giây). Startup gate sẽ từ chối `enabled: false` khi các kênh đang được bật. Thông tin xác thực kênh lưu từ giao diện web trên bất kỳ Pod nào được lưu trữ dưới dạng mã hóa trong cơ sở dữ liệu và truyền tới Pod đang giữ nền tảng đó trong vòng một chu kỳ gia hạn; việc tiếp quản sẽ làm mất các phản hồi IM mà Pod cũ vẫn đang gửi dở, mặc dù bản thân các lượt chạy vẫn hoàn tất và thread của chúng vẫn đọc được trên giao diện web. Vẫn chỉ chạy đơn instance (single-instance): đăng nhập QR WeChat và các công cụ trình duyệt (browser tools). Hãy giữ một replica khi các tính năng này được bật.
+
+### Thiết lập K8s Provisioner
+
+Provisioner quản lý các sandbox Pod trong cluster Kubernetes. Nó được tích hợp sẵn trong `docker/docker-compose-dev.yaml`.
+
+<Steps>
+
+#### Cấu hình provisioner
+
+Thiết lập các biến môi trường bắt buộc trong `.env` hoặc tệp ghi đè compose:
+
+```bash
+K8S_NAMESPACE=deer-flow
+SANDBOX_IMAGE=enterprise-public-cn-beijing.cr.volces.com/vefaas-public/all-in-one-sandbox:latest
+DEER_FLOW_ROOT=/absolute/path/to/deer-flow
+```
+
+#### Cấu hình sandbox provider
+
+```yaml
+# config.yaml
+sandbox:
+  use: deerflow.community.aio_sandbox:AioSandboxProvider
+  provisioner_url: http://provisioner:8002
+```
+
+#### Cấu hình lưu trữ dữ liệu bền vững
+
+Đối với production, sử dụng PVC thay vì volume hostPath:
+
+```bash
+# Trong .env hoặc môi trường compose
+USERDATA_PVC_NAME=deer-flow-userdata-pvc
+SKILLS_PVC_NAME=deer-flow-skills-pvc
+```
+
+Khi `USERDATA_PVC_NAME` được thiết lập, provisioner tự động sử dụng subPath (`deer-flow/users/{user_id}/threads/{thread_id}/user-data`) để các thread của mỗi người dùng có thư mục riêng trong PVC.
+
+</Steps>
+
+### Cấu hình nginx
+
+nginx định tuyến toàn bộ lưu lượng tới frontend hoặc Gateway. `/api/langgraph/*` được viết lại (rewrite) thành các route `/api/*` tương thích LangGraph của Gateway, vì vậy không cần upstream LangGraph riêng biệt.
+
+### Xác thực
+
+DeerFlow App sử dụng [Better Auth](https://www.better-auth.com/) để quản lý phiên. Trong môi trường production:
+
+1. Đặt `BETTER_AUTH_SECRET` thành một chuỗi ngẫu nhiên mạnh (tối thiểu 32 ký tự).
+2. Đặt `BETTER_AUTH_URL` thành URL công khai của bạn (ví dụ: `https://your-domain.com`).
+
+```bash
+# Tạo một secret
+openssl rand -base64 32
+```
+
+### Khuyến nghị tài nguyên
+
+| Dịch vụ                          | Tối thiểu        | Khuyến nghị      |
+| -------------------------------- | ---------------- | ---------------- |
+| Gateway + agent runtime          | 2 vCPU, 4 GB RAM | 4 vCPU, 8 GB RAM |
+| Frontend                         | 0.5 vCPU, 512 MB | 1 vCPU, 1 GB     |
+| Sandbox container (mỗi phiên)    | 1 vCPU, 1 GB     | 2 vCPU, 2 GB     |
+
+## Xác minh triển khai
+
+Từ máy host, kiểm tra trạng thái sẵn sàng của Gateway thông qua địa chỉ nginx bạn dùng cho workspace. Ví dụ sử dụng mặc định `localhost:2026`. Nếu bạn đã đổi cổng Compose, hãy dùng cổng host do `docker port deer-flow-nginx 2026/tcp` trả về.
+
+```bash
+curl -i http://localhost:2026/health/ready
+```
+
+Gateway sẵn sàng sẽ trả về HTTP 200 và `"status": "ready"`. HTTP 503 với `"status": "degraded"` nghĩa là một kiểm tra phụ thuộc bắt buộc đã thất bại. Endpoint này là công khai. Việc liệt kê model tại `/api/models` yêu cầu thông tin xác thực khi tính năng xác thực được bật.
+
+<Cards num={2}>
+  <Cards.Card title="Cấu hình" href="/docs/application/configuration" />
+  <Cards.Card
+    title="Vận hành & Xử lý sự cố"
+    href="/docs/application/operations-and-troubleshooting"
+  />
+</Cards>

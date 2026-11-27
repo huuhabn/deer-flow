@@ -1,0 +1,126 @@
+---
+title: Nguyên lý thiết kế
+description: Hiểu rõ các nguyên lý thiết kế đằng sau DeerFlow Harness giúp bạn sử dụng hiệu quả, mở rộng tự tin và dự đoán chính xác hành vi của agent trong môi trường production.
+---
+
+import { Callout } from "nextra/components";
+
+# Nguyên lý thiết kế
+
+<Callout type="info" emoji="🏗️">
+  DeerFlow được xây dựng xoay quanh một ý tưởng cốt lõi: hành vi của agent nên
+  được kết hợp từ những thành phần nhỏ, có thể quan sát và thay thế được —
+  không phải mã hóa cứng vào một đồ thị quy trình cố định.
+</Callout>
+
+Hiểu rõ các nguyên lý thiết kế đằng sau DeerFlow Harness giúp bạn sử dụng hiệu quả, mở rộng tự tin và dự đoán chính xác hành vi của agent trong môi trường production.
+
+## Tại sao là Harness, chứ không phải Framework
+
+Một framework cung cấp cho bạn các lớp trừu tượng và các khối xây dựng. Bạn tự lắp ráp các phần đó và viết mã kết dính để nối chúng lại với nhau.
+
+Một **harness** đi xa hơn thế. Nó đóng gói một runtime có định hướng rõ ràng và sẵn sàng chạy để agent có thể thực hiện công việc thực tế mà bạn không phải xây dựng lại cùng một hạ tầng mỗi lần.
+
+DeerFlow là một harness vì nó tích hợp sẵn:
+
+- một lead agent với khả năng định tuyến công cụ,
+- một chuỗi middleware bao bọc mọi lượt gọi LLM,
+- môi trường thực thi sandbox cô lập cho tệp tin và câu lệnh,
+- các kỹ năng (skills) nạp năng lực chuyên biệt theo nhu cầu,
+- các subagent để ủy quyền công việc song song,
+- bộ nhớ (memory) để duy trì tính liên tục giữa các phiên, và
+- một hệ thống cấu hình kiểm soát toàn bộ những thành phần đó.
+
+Bạn không cần phải thiết kế tầng điều phối (orchestration layer) từ đầu. Chính harness là tầng điều phối.
+
+## Tác vụ dài hạn (Long-horizon) là bài toán trọng tâm
+
+DeerFlow được thiết kế cho những tác vụ đòi hỏi nhiều hơn một lượt trao đổi prompt-phản hồi đơn lẻ. Một agent xử lý tác vụ dài hạn hữu ích phải:
+
+1. lập kế hoạch,
+2. gọi các công cụ theo trình tự,
+3. kiểm tra và chỉnh sửa tệp tin,
+4. phục hồi khi có sự cố xảy ra,
+5. ủy quyền công việc cho subagent khi tác vụ quá rộng, và
+6. trả về một artifact cụ thể khi kết thúc.
+
+Mọi quyết định kiến trúc trong DeerFlow đều được đánh giá dựa trên kịch bản sử dụng này. Các trao đổi ngắn, không lưu trạng thái rất dễ làm. Những quy trình nhiều bước, kéo dài dưới áp lực thực tế mới là mục tiêu.
+
+## Chuỗi Middleware thay cho kế thừa
+
+DeerFlow không yêu cầu bạn tạo lớp con (subclass) của agent hay ghi đè phương thức để thay đổi hành vi. Thay vào đó, nó sử dụng một **chuỗi middleware** bao bọc mọi lượt gọi LLM.
+
+Mỗi middleware là một plugin nhỏ, tập trung, có thể kiểm tra hoặc chỉnh sửa trạng thái của agent trước và sau khi gọi model. Hành vi của lead agent được quyết định hoàn toàn bởi các middleware đang được kích hoạt.
+
+Thiết kế này mang lại nhiều lợi ích:
+
+- Từng hành vi riêng lẻ (bộ nhớ, tóm tắt, làm rõ yêu cầu, phát hiện vòng lặp) được cô lập và có thể kiểm thử độc lập.
+- Chuỗi middleware có thể được mở rộng mà không cần chạm vào logic lõi của agent.
+- Tác động của mỗi middleware đều minh bạch và có thể kiểm toán vì nó chỉ chạm vào phần trạng thái mà nó khai báo.
+
+Xem trang [Middleware](/docs/harness/middlewares) để biết danh sách đầy đủ và cách cấu hình.
+
+## Kỹ năng (Skills) mang lại chuyên môn hóa mà không gây nhiễu
+
+Một **skill** là một gói năng lực hướng tác vụ. Nó chứa hướng dẫn, quy trình làm việc, các thực hành tốt nhất và bất kỳ công cụ hay tài nguyên nào giúp agent hoạt động hiệu quả ở một loại công việc cụ thể.
+
+Quyết định thiết kế then chốt là các kỹ năng được nạp **theo nhu cầu (on demand)**. Agent nền tảng vẫn giữ tính tổng quát. Khi một tác vụ đòi hỏi nghiên cứu sâu, kỹ năng nghiên cứu được nạp vào. Khi tác vụ đòi hỏi phân tích dữ liệu, kỹ năng phân tích được nạp vào.
+
+Điều này rất quan trọng vì nó giữ cho ngữ cảnh của agent nền tảng luôn gọn gàng. Một prompt chuyên biệt để viết bài báo học thuật sẽ không làm nhiễu phiên làm việc tập trung vào lập trình. Kỹ năng chỉ chèn nội dung của chúng đúng lúc liên quan và không dư thừa.
+
+Kỹ năng cũng giúp hệ thống dễ mở rộng. Thêm một năng lực mới vào DeerFlow đồng nghĩa với việc viết một gói kỹ năng mới, chứ không phải sửa đổi phần lõi của agent.
+
+## Sandbox là môi trường thực thi
+
+DeerFlow cung cấp cho agent một **sandbox**: một không gian làm việc cô lập nơi chúng có thể đọc tệp, ghi kết quả, chạy lệnh và tạo ra artifacts.
+
+Điều này biến agent từ một bộ sinh văn bản thành một hệ thống có thể làm việc thực sự. Thay vì chỉ mô tả nên viết mã gì, agent có thể tự viết mã, chạy thử và xác minh kết quả.
+
+Sự cô lập rất quan trọng vì quá trình thực thi cần có tính tái lập và kiểm soát được. Sandbox chính là lý do DeerFlow có thể hỗ trợ hành động thực tế thay vì chỉ hội thoại.
+
+Có hai chế độ khả dụng:
+
+- **LocalSandbox**: thao tác tệp trong không gian làm việc thông qua các công cụ chuyên dụng.
+- **Sandbox dựa trên container**: các lệnh chạy trong một container cô lập (Docker hoặc Apple Container). Phù hợp cho môi trường đa người dùng và triển khai production.
+
+## Kỹ thuật ngữ cảnh (Context engineering) giúp các tác vụ dài luôn trong tầm kiểm soát
+
+Áp lực ngữ cảnh là thách thức chính đối với các agent xử lý tác vụ dài hạn. Nếu mọi thứ cứ tích tụ vô hạn trong cửa sổ ngữ cảnh, agent sẽ trở nên chậm hơn, nhiễu hơn và kém tin cậy hơn.
+
+DeerFlow giải quyết vấn đề này thông qua **kỹ thuật ngữ cảnh (context engineering)** — kiểm soát có chủ đích những gì agent nhìn thấy, ghi nhớ và bỏ qua ở từng bước:
+
+- **Tóm tắt (Summarization)**: khi cuộc hội thoại trở nên quá dài, các lượt cũ hơn được tóm tắt và thay thế. Agent giữ lại được ý nghĩa mà không bị phình khối lượng dữ liệu.
+- **Ngữ cảnh subagent giới hạn phạm vi**: khi công việc được ủy quyền cho một subagent, subagent đó chỉ nhận những thông tin cần thiết cho phần việc của nó, không nhận toàn bộ lịch sử của agent cha.
+- **Bộ nhớ làm việc bên ngoài**: các tệp và artifacts được tạo ra trong quá trình làm việc nằm trên ổ đĩa, không nằm trong cửa sổ ngữ cảnh. Agent tham chiếu tới chúng khi cần.
+- **Nạp bộ nhớ (Memory injection)**: các dữ kiện xuyên phiên được đưa vào system prompt với ngân sách token được kiểm soát.
+
+Đây là một trong những ý tưởng quan trọng nhất của DeerFlow. Hành vi agent tốt không chỉ phụ thuộc vào một model mạnh hơn, mà còn nằm ở việc cung cấp cho model đúng tập dữ liệu làm việc vào đúng thời điểm.
+
+## Cấu hình dẫn dắt hành vi
+
+Mọi hành vi có ý nghĩa trong DeerFlow đều được kiểm soát thông qua `config.yaml`. Hệ thống được thiết kế để người vận hành có thể thay đổi cách agent hoạt động — sử dụng model nào, có bật tóm tắt hay không, giới hạn subagent ra sao, công cụ nào khả dụng — mà không cần chạm vào mã nguồn.
+
+Nguyên lý thiết kế này mang lại ba hệ quả:
+
+1. **Khả năng tái lập**: một tệp cấu hình là bản mô tả đầy đủ hành vi của agent tại một thời điểm.
+2. **Khả năng triển khai**: cùng một mã nguồn có thể chạy khác nhau ở các môi trường khác nhau nhờ cấu hình khác nhau.
+3. **Khả năng kiểm toán**: những gì agent có thể và không thể làm đều hiển thị rõ ràng ở một nơi duy nhất.
+
+Cơ chế nội suy biến môi trường (`api_key: $OPENAI_API_KEY`) giúp giữ bí mật nằm ngoài các tệp cấu hình được commit trong khi vẫn giữ nguyên cấu trúc.
+
+## Tóm tắt
+
+| Nguyên lý                   | Ý nghĩa trong thực tế                                           |
+| --------------------------- | --------------------------------------------------------------- |
+| Harness, không phải framework | Runtime sẵn sàng chạy với toàn bộ hạ tầng đã được kết nối sẵn   |
+| Ưu tiên tác vụ dài hạn      | Kiến trúc mặc định cho các tác vụ nhiều bước, nhiều công cụ, nhiều lượt |
+| Middleware thay vì kế thừa  | Hành vi được kết hợp từ các plugin nhỏ, cô lập                  |
+| Skills để chuyên môn hóa    | Năng lực chuyên ngành nạp theo nhu cầu, giữ phần lõi gọn gàng   |
+| Sandbox để thực thi         | Không gian làm việc cô lập cho thao tác tệp và lệnh thực tế     |
+| Kỹ thuật ngữ cảnh           | Quản lý chủ động những gì agent thấy để duy trì hiệu quả        |
+| Dẫn dắt bằng cấu hình       | Mọi hành vi chính đều được kiểm soát thông qua `config.yaml`    |
+
+<Cards num={2}>
+  <Cards.Card title="Lead Agent" href="/docs/harness/lead-agent" />
+  <Cards.Card title="Middleware" href="/docs/harness/middlewares" />
+</Cards>

@@ -1,0 +1,31 @@
+---
+title: Giới thiệu
+description: DeerFlow là một runtime harness để xây dựng các hệ thống agent dài hạn với skills, memory, tools và thực thi trong sandbox.
+---
+
+
+# Giới thiệu
+
+Chào mừng đến với DeerFlow!
+
+DeerFlow là một framework để xây dựng và vận hành các hệ thống agent. Thay vì coi một AI agent chỉ là trình sinh văn bản đơn thuần hoặc một đồ thị workflow cứng nhắc, DeerFlow cung cấp một **runtime harness** vững chắc, đóng gói các thành phần cốt lõi cần thiết để agent thực hiện những công việc dài hạn có ý nghĩa.
+
+## DeerFlow là gì?
+
+DeerFlow thu hẹp khoảng cách giữa các LLM thô và các workflow agent sẵn sàng cho môi trường production. Hệ thống tập trung vào các năng lực thiết yếu để hoàn thành những tác vụ phức tạp:
+
+- **Lập kế hoạch dài hạn (Long-Horizon Planning)**: Giữ cho agent đi đúng hướng và mạch lạc xuyên suốt nhiều chu kỳ suy luận và gọi tool.
+- **Phân rã qua Subagent**: Chia nhỏ công việc phức tạp thành các tác vụ song song, cô lập để không làm quá tải context window của agent chính.
+- **Thực thi trong Sandbox**: Cung cấp cho agent một môi trường hệ thống tệp an toàn, cô lập, nơi chúng có thể ghi tệp, chạy kiểm thử và thực thi mã nguồn.
+- **Skills & Tools mô-đun hóa**: Nạp các năng lực một cách linh hoạt để phần lõi của agent luôn tổng quát trong khi vẫn thích nghi với từng khối lượng công việc cụ thể (ví dụ: nghiên cứu chuyên sâu hoặc phân tích dữ liệu).
+- **Memory bền vững & Context Engineering**: Quản lý những gì agent ghi nhớ, tóm tắt hoặc bỏ qua xuyên suốt các lượt hội thoại và phiên làm việc.
+
+## Nội dung phần này
+
+Để giúp bạn xây dựng tư duy đúng đắn trước khi đi sâu vào triển khai:
+
+<Cards num={3}>
+  <Cards.Card title="Tại sao chọn DeerFlow" href="/docs/introduction/why-deerflow" />
+  <Cards.Card title="Khái niệm cốt lõi" href="/docs/introduction/core-concepts" />
+  <Cards.Card title="Harness và App" href="/docs/introduction/harness-vs-app" />
+</Cards>

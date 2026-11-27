@@ -1,0 +1,108 @@
+---
+title: Giới hạn, Ngân sách và Năng lực
+description: Mọi giới hạn áp dụng cho subagent, kèm khóa cấu hình, giá trị mặc định, dải giá trị và những gì người dùng thấy khi giới hạn kích hoạt. Bao gồm các cơ chế bảo vệ chống chạy quá đà, năng lực toàn tiến trình và chính sách hàng đợi.
+---
+
+import { Callout } from "nextra/components";
+
+# Giới hạn, Ngân sách và Năng lực
+
+Một subagent chạy vòng lặp agent của riêng nó, nên nó cần những cơ chế bảo vệ tương tự như Lead Agent. Chương này tổng hợp mọi giới hạn vào một bảng và sau đó giải thích biểu hiện của từng giới hạn khi kích hoạt.
+
+## Tổng quan
+
+| Giới hạn                   | Khóa cấu hình / khóa ngữ cảnh                                                  | Mặc định                                                                                     | Dải giá trị                                    | Khi kích hoạt                                                                                                                     |
+| -------------------------- | ------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------- | ---------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| Đồng thời mỗi phản hồi     | khóa ngữ cảnh request `max_concurrent_subagents`                               | `subagent_runtime.max_running` (3)                                                           | 1 đến 64, bị chặn bởi `subagent_runtime.max_running` | Các lệnh gọi `task` vượt quá bị loại bỏ và chỉ ghi log                                                                          |
+| Tổng số mỗi lượt chạy      | `subagents.max_total_per_run`; khóa ngữ cảnh request `max_total_subagents` ghi đè | 6                                                                                            | 1 đến 50                                       | Các lệnh gọi vượt quá bị loại bỏ. Nếu tổng đã hết từ trước phản hồi, `[SUBAGENT LIMIT REACHED] ...` được nối vào tin nhắn trợ lý và `stop_reason` của lượt chạy thành `subagent_limit_capped`; phản hồi chỉ vừa chạm trần được cắt bớt kèm một dòng log |
+| Số lượt (Turns)            | `subagents.max_turns` (chỉ tích hợp sẵn), `subagents.agents.<name>.max_turns` | general-purpose 150, bash 60, custom 50                                                      | tối thiểu 1                                    | Giữ lại kết quả từng phần và đánh dấu `turn_capped`; `failed` khi không có văn bản khả dụng                                       |
+| Timeout                    | `subagents.timeout_seconds` (chỉ tích hợp sẵn), `subagents.agents.<name>.timeout_seconds` | tích hợp sẵn 1800 s, custom và managed 900 s                                                 | tối thiểu 1                                    | Trạng thái `timed_out`; đồng hồ thực thi bắt đầu khi được cấp slot năng lực                                                      |
+| Số lần thử polling         | Suy ra từ cả hai khoảng chờ: `(queue_timeout_seconds + timeout_seconds + 60) / 5` lần, mỗi 5 giây | theo timeout                                                                                 |                                                | Trạng thái `polling_timed_out`; runtime yêu cầu hủy và lên lịch dọn dẹp trì hoãn                                                  |
+| Ngân sách token            | `subagents.token_budget`, `subagents.agents.<name>.token_budget`               | bật; `max_tokens` 2.000.000, hoặc 1.000.000 khi bật tóm tắt; `warn_threshold` 0.7            | `max_tokens` tối thiểu 1000                    | Lượt đang chạy bị chặn trần và buộc kết thúc: `completed` + `token_capped`                                                        |
+| Phát hiện vòng lặp         | `loop_detection` (dùng chung với Lead Agent)                                   | bật; `warn_threshold` 3, `hard_limit` 5, `window_size` 20; chỉ số tần suất ở 30 và 50 lần gọi |                                                | Các lệnh gọi giống hệt nhau không tiến triển có thể tạo `completed` + `loop_capped`; ngưỡng tần suất chỉ ghi log chỉ số           |
+| Tóm tắt (Summarization)    | `summarization` (dùng chung với Lead Agent)                                    | cấu hình mẫu: bật, kích hoạt ở 32.000 token, giữ lại 10 tin nhắn cuối                        |                                                | System prompt và tin nhắn người dùng mới nhất được giữ lại; bản tóm tắt vào `summary_text` và được chèn lại mỗi lần gọi           |
+| Năng lực toàn tiến trình   | `subagent_runtime.max_running`                                                 | 3                                                                                            | 1 đến 64                                       | Khi đầy, đưa vào hàng đợi hoặc từ chối theo `admission_policy`                                                                    |
+| Giới hạn hàng đợi          | `subagent_runtime.max_queued`                                                  | 64                                                                                           | 0 đến 10.000                                   | Bị từ chối khi hàng đợi đầy: `Subagent execution capacity is full (3 running, 64 queued)`                                         |
+| Chính sách tiếp nhận       | `subagent_runtime.admission_policy`                                            | `queue`                                                                                      | `queue` / `reject`                             | Với `reject`, tập slot đầy sẽ thất bại ngay lập tức                                                                               |
+| Timeout hàng đợi           | `subagent_runtime.queue_timeout_seconds`                                       | 300                                                                                          | 1 đến 86.400                                   | `Timed out after 300s waiting for a subagent execution slot`, trạng thái `failed`; thời gian chờ này không tiêu tốn execution timeout |
+| Phiên shell AIO            | `sandbox.environment.MAX_SHELL_SESSIONS`                                       | mặc định image 10; tự động đặt thành `max_running + 1` khi cần                               | không thấp hơn `max_running + 1`               | Lỗi khởi động khi quá thấp; xem [Sandbox và Cô lập](/docs/harness/subagents/sandbox)                                              |
+
+Bốn trường của `subagent_runtime` được đóng băng khi Gateway khởi động và cần khởi động lại để thay đổi. Chúng giới hạn cả các lệnh gọi `task` thông thường lẫn các lô bền vững. Các ủy thác nằm trong hàng đợi chờ bất đồng bộ mà không chiếm giữ luồng thực thi. Việc từ chối năng lực hoặc hết thời gian chờ hàng đợi trở thành kết quả `failed` cho một `task` thông thường; các mục của lô bền vững sẽ được đưa lại vào hàng đợi thay thế.
+
+## Mức đồng thời và tổng số
+
+`SubagentLimitMiddleware` chỉ được cài đặt trên chuỗi của Lead Agent và thực thi hai cổng kiểm soát:
+
+- **Đồng thời mỗi phản hồi (Per-response concurrency)**: số lượng lệnh gọi `task` tối đa mà một phản hồi của model có thể chứa. Mặc định bằng năng lực tiến trình `max_running` (mặc định 3) và bị chặn bởi nó. Các lệnh gọi vượt quá bị loại bỏ mà không nối thêm văn bản, chỉ có một dòng log. Dòng HARD LIMITS trong prompt thông báo cho model biết con số này.
+- **Tổng số mỗi lượt chạy (Per-run total)**: tổng số lần ủy thác tích lũy trong một lượt chạy, mặc định là 6, tương ứng hai đợt đầy đủ ở mức đồng thời mặc định. Chỉ các mục sổ cái được gắn thẻ với `run_id` hiện tại mới được tính; khi không có `run_id`, middleware ghi log cảnh báo và đếm toàn bộ thread. Các lệnh gọi vượt quá phần tổng còn lại bị gỡ bỏ. Khi một phản hồi chỉ vừa chạm qua ngưỡng trần, việc cắt bớt chỉ được ghi log. Một khi tổng số đã cạn kiệt từ trước phản hồi, toàn bộ các lệnh gọi `task` trong phản hồi đó bị gỡ bỏ, `stop_reason` của lượt chạy chuyển thành `subagent_limit_capped`, và tin nhắn trợ lý được nối thêm:
+
+```
+[SUBAGENT LIMIT REACHED] The subagent delegation limit for this run has been reached. Continue using the subagent results already collected, execute remaining simple work directly, or summarize the remaining work instead of launching more subagents.
+```
+
+Cả hai cổng đều phụ thuộc vào sổ cái do `DurableContextMiddleware` ghi. Các graph được dựng trực tiếp bằng `create_deerflow_agent` hiện tự động bao gồm middleware này; xem [Nhà phát triển và Tích hợp](/docs/harness/subagents/developers).
+
+`batch_task` không tính vào tổng số mỗi lượt chạy; nó có `max_live_items` và `max_running_items` riêng.
+
+## Số lượt và timeout
+
+`max_turns` là khái niệm lượt hướng tới người vận hành: một lần gọi model cộng với các công cụ mà nó chạy. Runtime chuyển đổi nó thành ngân sách super-step của LangGraph:
+
+```
+recursion_limit = max_turns × (nodes per turn) + (one-time nodes per invocation)
+```
+
+Số node mỗi lượt bằng số hook `before_model` / `after_model` được triển khai trên chuỗi middleware cộng 2 (node model và node tools); số node chạy một lần bằng số hook `before_agent` / `after_agent`. Do đó, cấu hình 150 lượt sẽ thực sự cho ra 150 lượt, bất kể có bao nhiêu middleware được cài đặt.
+
+Khi hết lượt, executor bắt lỗi `GraphRecursionError`, giữ lại văn bản trợ lý cuối cùng làm kết quả từng phần và đánh dấu là `turn_capped`.
+
+Execution timeout bắt đầu tính khi bộ điều khiển năng lực cấp một slot và bao gồm cả bước hoàn tất kết quả. Thời gian chờ hàng đợi có giới hạn riêng là `queue_timeout_seconds`. Một khi execution timeout trôi qua, subagent báo cáo `timed_out` ngay cả khi nó sắp công bố kết quả thành công. Số lượt và timeout là hai trục độc lập: khi bạn tăng `max_turns`, thường hãy tăng cả `timeout_seconds`, nếu không lỗi sẽ chỉ chuyển từ hết lượt sang hết thời gian.
+
+## Cơ chế bảo vệ chống chạy quá đà
+
+Chuỗi middleware của subagent phản chiếu bốn cơ chế bảo vệ của Lead Agent:
+
+- **Phát hiện vòng lặp** (`LoopDetectionMiddleware`): cảnh báo và dừng một subagent lặp lại cùng một lệnh gọi công cụ mà không có tiến triển. Subagent không có `task`, nên chỉ có heuristic vòng lặp công cụ (tool-loop) mới có thể kích hoạt. Lệnh dừng cứng dựa trên hash đánh dấu kết quả là `completed` + `subagent_stop_reason=loop_capped`. Các ngưỡng tần suất tên công cụ chỉ phát ra chỉ số INFO phục vụ giám sát khối lượng công việc và chi phí; chúng không cảnh báo hay dừng lượt chạy. Được điều khiển bởi cấu hình `loop_detection`, với `tool_freq_overrides` cho ngưỡng chỉ số theo từng công cụ.
+- **Ngân sách token** (`TokenBudgetMiddleware`): theo dõi tổng token tích lũy của lượt chạy so với `subagents.token_budget`. Ở ngưỡng dừng cứng, nó tước bỏ các lệnh gọi công cụ của lượt hiện tại và buộc trả lời cuối cùng, đánh dấu kết quả là `completed` + `token_capped`. Khi chạm `warn_threshold`, nó chèn một cảnh báo ngân sách một lần vào lần gọi model tiếp theo của subagent và ghi log ở mức INFO.
+- **Độ dài đầu ra** (`ModelLengthFinishReasonMiddleware`): khi provider dừng phản hồi ở giới hạn đầu ra (`finish_reason=length`, `stop_reason=max_tokens`, `MAX_TOKENS`, hoặc `max_output_tokens` của Responses), các lệnh gọi công cụ trong phản hồi đó bị loại bỏ vì đối số của chúng có thể bị cắt cụt, và kết quả được đánh dấu `completed` + `model_length_capped`.
+- **Tóm tắt** (`DeerFlowSummarizationMiddleware`): nén các bản ghi hội thoại subagent dài dưới cùng công tắc `summarization.enabled` như Lead Agent, và mặc định tóm tắt bằng chính model của subagent. Việc nén giữ nguyên system prompt của subagent (vai trò, report contract, ghi chú nghiệm thu, chỉ mục skill, danh mục công cụ trì hoãn) và tin nhắn người dùng mới nhất. `DurableContextMiddleware` đứng trước bước tóm tắt và chèn lại `summary_text` vào các request sau, nên lịch sử đã nén không bao giờ bắt đầu bằng một tin nhắn trợ lý.
+
+Trần token mặc định được gắn với công tắc tóm tắt: 1.000.000 khi bật nén, 2.000.000 khi tắt. Giá trị `subagents.token_budget.max_tokens` tường minh (toàn cục hoặc theo từng agent) luôn được ưu tiên, nên việc bật/tắt tóm tắt không bao giờ âm thầm thay đổi giá trị bạn đã ghim.
+
+## Ví dụ cấu hình
+
+```yaml
+subagent_runtime:              # cần khởi động lại; dùng chung bởi task và batches
+  max_running: 3
+  max_queued: 64
+  admission_policy: queue       # hoặc reject
+  queue_timeout_seconds: 300
+
+subagents:
+  timeout_seconds: 1800         # timeout mặc định cho subagent tích hợp sẵn
+  # max_turns: 120              # ghi đè số lượt toàn cục cho tích hợp sẵn; bỏ trống giữ 150 / 60
+  max_total_per_run: 6          # số lần ủy thác mỗi lượt chạy, từ 1 đến 50
+
+  token_budget:
+    enabled: true
+    max_tokens: 2000000
+    warn_threshold: 0.7
+
+  agents:
+    general-purpose:
+      timeout_seconds: 2700     # 45 phút cho nghiên cứu chuyên sâu
+      max_turns: 250
+      token_budget:
+        max_tokens: 3000000
+    bash:
+      timeout_seconds: 300
+      max_turns: 80
+```
+
+Các ghi đè theo từng agent thắng giá trị toàn cục. `timeout_seconds` và `max_turns` toàn cục chỉ áp dụng cho subagent tích hợp sẵn; subagent tùy chỉnh và được quản lý có giá trị mặc định riêng, nên hãy thay đổi chúng thông qua `agents.<name>`.
+
+<Callout type="tip">
+  Để chỉ cho phép đúng một subagent chạy tại một thời điểm, hãy đặt
+  `max_concurrent_subagents` trong ngữ cảnh request thành 1. Ngưỡng sàn là 1;
+  nó không bị đẩy lên thành 2.
+</Callout>

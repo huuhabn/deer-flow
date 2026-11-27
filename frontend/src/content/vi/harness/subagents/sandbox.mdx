@@ -1,0 +1,84 @@
+---
+title: Sandbox và Cô lập
+description: Cách Lead Agent và các subagent chạy đồng thời dùng chung một thread sandbox mà không can thiệp lẫn nhau, những phần nào trong chuỗi middleware và môi trường thực thi của subagent được cô lập, và giới hạn phiên mà người vận hành phải khớp.
+---
+
+import { Callout } from "nextra/components";
+
+# Sandbox và Cô lập
+
+## Một thread sandbox dùng chung
+
+Lead Agent và mọi subagent mà nó điều phối sử dụng **cùng một thread sandbox**: cùng hệ thống tệp, cùng `/mnt/user-data/workspace` và `/mnt/user-data/outputs`. Một tệp do subagent ghi ra có thể được Lead Agent đọc ngay lập tức và ngược lại.
+
+Việc dùng chung làm nảy sinh hai vấn đề, và runtime giải quyết bằng hai cơ chế:
+
+### Execution lease
+
+Mỗi lượt chạy (Lead Agent hoặc subagent) giữ một execution lease cục bộ trong tiến trình khi sử dụng sandbox; lease owner id của một subagent có dạng `subagent:<task_id>`. Hàm `release()` của sandbox provider chỉ chạy khi **lease cuối cùng** được giải phóng, nên một subagent kết thúc sớm không làm tạm dừng sandbox mà các subagent anh em của nó vẫn đang dùng. Việc giải phóng lease được bảo vệ (shielded) và rút cạn khi hủy, nên nó không bao giờ dừng nửa chừng.
+
+### Phiên shell độc lập
+
+Bên trong một AIO sandbox, mỗi chủ sở hữu lease nhận được **persistent shell session** riêng, được tạo lười theo scope id với một tên UUID. Các subagent chạy đồng thời không còn dùng chung phiên ngầm định của image, nên `cd`, biến môi trường và các tiến trình nền của chúng tách biệt nhau. Các lệnh có biến môi trường tường minh sử dụng một lần gọi `bash.exec` riêng lẻ và đi vòng qua phiên bền vững.
+
+Khôi phục khi một phiên gặp sự cố:
+
+- Server báo `session not found` (404): phiên được tạo lại một lần và lệnh được thử lại.
+- Server trả về `ErrorObservation`: lệnh được thử lại trên một phiên mới và phiên cũ bị loại bỏ.
+- Giải phóng lease sẽ dọn dẹp scope và phiên của nó.
+
+## Khớp giới hạn phiên AIO
+
+Image AIO cho phép tối đa 10 phiên shell theo mặc định (`MAX_SHELL_SESSIONS`) và loại bỏ phiên nhàn rỗi cũ nhất khi vượt quá; lệnh tiếp theo của một subagent bị loại bỏ sẽ nhận lỗi `404 Session not found`. DeerFlow cần `subagent_runtime.max_running + 1` phiên, phiên dư ra dành cho shell riêng của Lead Agent.
+
+- Khi không có `sandbox.environment.MAX_SHELL_SESSIONS` tường minh, các container cục bộ tự động nhận giá trị yêu cầu bất cứ khi nào nó vượt quá 10.
+- Một giá trị tường minh thấp hơn yêu cầu sẽ làm Gateway thất bại khi khởi động: `sandbox.environment.MAX_SHELL_SESSIONS must be at least subagent_runtime.max_running + 1`.
+- Ở chế độ provisioner, Gateway chuyển tiếp `max_shell_sessions` tới sandbox Pod. Một provisioner cũ hơn không báo lại trường này, và Gateway sẽ báo lỗi lệch phiên bản; hãy nâng cấp provisioner cùng lúc với Gateway.
+
+## Khi nào subagent bash khả dụng
+
+Subagent `bash` chỉ đi vào danh mục khi `is_host_bash_allowed()` trả về true:
+
+| Cấu hình sandbox             | Kết quả                    |
+| ---------------------------- | -------------------------- |
+| Không có mục `sandbox`       | Không khả dụng             |
+| Provider container hoặc từ xa | Khả dụng                   |
+| `LocalSandboxProvider`       | Chỉ có các công cụ tệp     |
+
+Hãy sử dụng một provider cô lập để ủy thác cho `bash`.
+
+## Lan truyền danh tính vào lệnh
+
+Các cuộc hội thoại được kích hoạt qua kênh IM mang danh tính người gửi trong ngữ cảnh runtime dưới dạng `channel_user_id`. Công cụ `task` chuyển tiếp nó xuống subagent, và mọi lệnh bash mà subagent chạy đều được thêm tiền tố `export DEERFLOW_CHANNEL_USER_ID=<value>;` (hoặc `unset DEERFLOW_CHANNEL_USER_ID;` khi IM id có mặt nhưng rỗng hoặc không hợp lệ; các lượt chạy không có danh tính IM không có tiền tố này). Giá trị dài tối đa 256 ký tự và được shell-quote, nên các script được ủy thác vẫn biết ai đang thực hiện.
+
+Mỗi lệnh bash cũng mang user id DeerFlow đã xác thực dưới dạng `DEERFLOW_USER_ID`, được phát ra làm tiền tố **ngoài cùng** — `export DEERFLOW_USER_ID=<value>; `, hoặc `unset DEERFLOW_USER_ID; ` khi id phân giải bị rỗng, không phải chuỗi hoặc dài hơn 256 ký tự. Nó đứng trước tiền tố kênh và lệnh `cd` vào workspace, nên đọc từ trái sang phải sẽ cho bạn biết lệnh chạy với tư cách người dùng nào, rồi đến người gửi IM nào. Khác với channel id, tiền tố này không bao giờ bị bỏ qua đối với lượt chạy không phải IM: `resolve_runtime_user_id` quay về `default`, nên mọi lệnh đều có thể quy trách nhiệm, và việc khai báo lại giá trị mỗi lần gọi giúp một phiên AIO shell được tái sử dụng không bị phân giải nhầm giá trị cũ.
+
+Trên **Windows local sandbox**, không có tiền tố nào được phát ra — `export`/`unset` không phải cú pháp hợp lệ dưới nhánh dự phòng PowerShell/cmd.exe của nó. Thay vào đó, user id được công bố thông qua môi trường tiến trình con, thứ mà `LocalSandbox` xếp lớp vào môi trường từng tiến trình (nó không có phiên bền vững cần giữ đồng bộ), trong khi channel id đơn giản là vắng mặt.
+
+Hãy coi cả hai biến shell là **thông tin tham khảo, không phải danh tính đã xác thực**. Bất kỳ lệnh bash nào cũng có thể ghi đè môi trường của chính nó, nên một skill cần phân quyền theo phạm vi người dùng phải phân giải danh tính ở phía server (`resolve_runtime_user_id`) thay vì tin tưởng `DEERFLOW_USER_ID`.
+
+## Chuỗi middleware của subagent
+
+`build_subagent_runtime_middlewares` lắp ráp chuỗi này. Nó dùng chung một phần nền với Lead Agent rồi nối thêm các middleware đặc thù của subagent. Đại khái, từ ngoài vào trong:
+
+1. Phần nền dùng chung: làm sạch đầu vào, phạm vi tri thức, ngân sách đầu ra công cụ, làm sạch nội dung từ xa, che giấu PII tùy chọn, dữ liệu thread, sandbox (không sở hữu bản chiếu skill), vá tool-call lơ lửng, xử lý lỗi LLM, biên nhận công cụ (luôn được render trên chuỗi subagent), phân quyền và rào chắn tùy chọn, kiểm toán sandbox, đọc trước khi ghi, tiến độ công cụ và xử lý lỗi công cụ.
+2. Kích hoạt skill (với một slash-source owner token mới cho mỗi lần dựng), kiểm toán kích hoạt công cụ trì hoãn, trình xem ảnh tùy chọn, định tuyến MCP và lọc công cụ trì hoãn.
+3. Phát hiện vòng lặp, ngân sách token, các middleware do extension đóng góp và xử lý lý do kết thúc an toàn (safety finish-reason).
+4. `DurableContextMiddleware`, tóm tắt và `SubagentDateContextMiddleware`.
+5. Gộp system-message (System-message coalescing) ở lớp trong cùng.
+
+Các middleware chỉ dành cho Lead **không** nằm trên chuỗi subagent: ngữ cảnh động (bộ nhớ người dùng, cập nhật nửa đêm), memory, todo, mức dùng token, tạo tiêu đề, giới hạn ủy thác, phản hồi kết thúc, xử lý lý do kết thúc độ dài model, làm rõ (clarification) và tải lên. Subagent nhận một lời nhắc `current_date` từ `SubagentDateContextMiddleware`, vốn không phụ thuộc vào cấu hình nào và không đọc bộ nhớ người dùng.
+
+## Cô lập thực thi
+
+- **Không checkpointing**: subgraph được biên dịch với `checkpointer=False`, và runtime không truyền tọa độ checkpoint nào như `thread_id` vào nó; LangGraph tự nhiên kế thừa namespace cha. Do đó, các tin nhắn của subagent không rò rỉ vào stream cha, và checkpointer đồng bộ của cha không thể làm vấp tiến trình con.
+- **Event loop chuyên biệt**: mọi subagent dùng chung một event loop toàn tiến trình trên một daemon thread tên `subagent-persistent-loop`, tách biệt khỏi request loop của Gateway. Vượt qua ranh giới đó sẽ tước bỏ các callback của cha gắn với loop gốc (như nhật ký thanh toán); mức dùng token và sự kiện kiểm toán đi về cha thông qua các proxy chuyên dụng.
+- **System prompt thường trú**: system prompt của subagent là system message đầu tiên trong trạng thái. Quá trình tóm tắt cắt theo chỉ mục nhưng giữ lại tường minh các system message và tin nhắn người dùng mới nhất, nên role prompt, report contract, ghi chú nghiệm thu và chỉ mục skill vẫn sống sót qua quá trình nén.
+- **Bản chiếu skill**: subagent không chiếu lại `/mnt/skills`; lượt chạy của Lead Agent sở hữu bản chiếu này. Danh sách skill cho phép của subagent chỉ giới hạn phạm vi khám phá và kích hoạt, không phải cô lập hệ thống tệp.
+
+<Callout type="info">
+  Subagent dùng chung `thread_id` của thread cha. Mọi tài nguyên theo thread
+  (sandbox, thư mục tải lên, bản chiếu skill) là giống hệt nhau cho cả hai;
+  mọi tài nguyên theo lượt chạy (nhật ký lượt chạy, checkpoint, ledger run id)
+  đều tham chiếu đến lượt chạy cha.
+</Callout>

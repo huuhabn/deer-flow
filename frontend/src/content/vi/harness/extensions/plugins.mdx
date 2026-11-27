@@ -1,0 +1,558 @@
+---
+title: Plugin Full-Stack
+description: Thử nghiệm. Một PluginContribution có thể đóng gói mã trình duyệt với các trang workspace và hành động hội thoại, các backend action có xác thực và các model tool. Bao gồm mọi trường và quy tắc kiểm tra, hai cơ chế truyền tải trình duyệt (inline module và static assets theo manifest), API trình duyệt, các HTTP endpoint và caching, mô hình bảo mật và hướng dẫn chi tiết ví dụ bookmarks.
+---
+
+import { Callout } from "nextra/components";
+
+# Plugin Full-Stack
+
+<Callout type="warning" emoji="🧪">
+  **Thử nghiệm (Experimental).** Contract của plugin là `api_version` 1. Cơ chế
+  truyền tải `BrowserModule` nội tuyến có mặt từ `deerflow-extension-api` 0.2.2,
+  và cơ chế `BrowserAssets` dựa trên manifest từ **0.2.3**. Các giao diện trang
+  và hành động được dùng chung bởi cả hai và vẫn có thể thay đổi trước bản 1.0.
+</Callout>
+
+Các loại đóng góp khác thay đổi những gì host làm ở hậu trường. Một **plugin** bổ sung tính năng mà người dùng có thể nhìn thấy và sử dụng: một trang trong workspace, một mục trong menu hội thoại, các backend action mà trang đó gọi được, và các tool mà mô hình gọi được. Tất cả đến từ một gói Python duy nhất được cài đặt qua quy trình extension thông thường, nên không cần build lại frontend DeerFlow và không có mã host nào dành riêng cho plugin.
+
+## Những gì người dùng thấy
+
+| Bề mặt                     | Nơi xuất hiện                                                                                              |
+| -------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| Tab **Extensions**         | Capability Center (`/workspace/capabilities?tab=extensions`). Một thẻ chỉ-đọc cho mỗi plugin đã cài: tiêu đề, mô tả và "Enabled · Managed by your administrator" hoặc "Disabled · ..." |
+| Trang Workspace            | `/workspace/extensions/{namespace}/{surface id}`, với một mục thanh bên tùy chọn. Host tạo URL; plugin không thể chiếm đường dẫn tùy ý |
+| Hành động hội thoại        | Một nhóm menu trong thanh công cụ chat và trong menu của từng hội thoại ở thanh bên                        |
+| Model tool                 | Một phần trong tập tool thông thường của agent, chịu cùng bộ lọc nhóm và chính sách như mọi tool khác      |
+
+Không có gì trên giao diện UI cài đặt, bật hoặc cấu hình được plugin. Danh mục là chỉ-đọc với tất cả mọi người, kể cả quản trị viên. Trình duyệt giữ nguyên tập plugin đã khám phá cho đến khi trang được tải lại thủ công.
+
+## Đóng góp (The contribution)
+
+`install()` tạo một `PluginContribution` và truyền vào `registry.plugin()`:
+
+| Trường        | Kiểu                                     | Mặc định       | Ý nghĩa                                                                                    |
+| ------------- | ---------------------------------------- | -------------- | ------------------------------------------------------------------------------------------ |
+| `namespace`   | `str`                                    | bắt buộc       | Định danh duy nhất, khớp `[a-z][a-z0-9_.-]{0,95}`, như `community.bookmarks`. Dùng trong URL và tên tool |
+| `title`       | `str`                                    | bắt buộc       | Tiêu đề thẻ và trang. Phải khác rỗng                                                       |
+| `description` | `str`                                    | `""`           | Văn bản trên thẻ                                                                           |
+| `enabled`     | `bool`                                   | **`False`**    | Công tắc bật của plugin. Action và tool từ chối chạy khi giá trị là `False`. Xem [Bật plugin](#enabling-a-plugin) |
+| `fields`      | `tuple[SettingsField]`                   | `()`           | Thiết lập triển khai không chứa bí mật. Xem [Thiết lập](#settings)                         |
+| `frontend`    | `BrowserModule \| BrowserAssets \| None` | `None`         | Mã trình duyệt. Xem [Mã trình duyệt](#browser-code)                                        |
+| `backend`     | `tuple[BackendAction]`                   | `()`           | Các action mà mã trình duyệt có thể gọi                                                    |
+| `tools`       | `tuple[ModelTool]`                       | `()`           | Các tool mà mô hình có thể gọi                                                             |
+| `api_version` | `int`                                    | `1`            | Phải là `1`                                                                                |
+
+Một đóng góp phải cung cấp ít nhất một trong các thành phần `frontend`, `backend`, hoặc `tools`. Registry kiểm tra toàn bộ đóng góp trước khi lưu bất kỳ phần nào, và ném `ValueError` ngay ở vi phạm đầu tiên:
+
+| Quy tắc                                                                           | Thông báo lỗi                                                 |
+| --------------------------------------------------------------------------------- | ------------------------------------------------------------- |
+| `api_version` là `1`                                                              | `Unsupported plugin contract`                                 |
+| Có ít nhất một browser module, backend action hoặc tool                           | `A plugin must contribute a browser module, backend action or tool` |
+| Tên tool khớp `[a-z][a-z0-9_]{0,63}`, duy nhất, có mô tả và handler `async`       | `Model tools require unique names, descriptions and async handlers` |
+| Schema của tool là JSON Schema kiểu object, nội tuyến hoàn toàn (xem [Model tool](#model-tools)) | `Invalid plugin object schema`                          |
+| Tên action khớp `[a-z][a-z0-9_-]{0,63}`, duy nhất và có handler `async`           | `Backend actions require unique names and async handlers`   |
+| `frontend` là `BrowserModule`, `BrowserAssets`, hoặc `None`                       | `Unsupported browser transport`                               |
+| Mã nội tuyến khác rỗng và tối đa 512 KiB UTF-8                                    | `Browser code must be nonempty and at most 512 KiB`           |
+| Manifest tài nguyên và mọi tệp được liệt kê vượt qua [quy tắc manifest](#manifest-rules) | `Unsupported browser asset manifest; ...`, `Browser assets must not contain symlinks`, ... |
+| Namespace, các trường thiết lập và định danh module hợp lệ (xem [Thiết lập](#settings)) | `Invalid settings contribution or namespace`, `Invalid or duplicate settings field`, ... |
+| Namespace và định danh browser module là duy nhất trên tất cả plugin đã nạp       | `Duplicate plugin namespace`, `Duplicate browser module`      |
+
+Mọi ngoại lệ thoát ra khỏi `install()`, bao gồm các `ValueError` này và `FileNotFoundError` khi một tệp liệt kê trong manifest không tồn tại, đều làm thất bại toàn bộ quá trình nạp extension đó: mọi thứ nó đã đăng ký bị rollback và Gateway ghi log lý do (xem [Mô hình Runtime](/docs/harness/extensions/runtime)).
+
+### Kiểm tra giá trị trả về
+
+`registry.plugin()` trả về `True` khi host chấp nhận đóng góp. Cài đặt mặc định của contract trả về `False`, đó là hành vi của một host cũ không hỗ trợ plugin. Một plugin vô nghĩa nếu thiếu giao diện UI của nó nên báo lỗi rõ ràng thay vì nạp nửa vời:
+
+```python
+if registry.plugin(contribution) is not True:
+    raise RuntimeError("this extension requires a host with full-stack plugin support")
+```
+
+## Bật một plugin
+
+Một plugin có **hai** công tắc, và cả hai đều phải bật:
+
+- `enabled` của bản ghi `plugins:` kiểm soát việc Gateway có import gói hay không. Các lệnh `enable` và `disable` của trình quản lý extension lật giá trị này.
+- `PluginContribution.enabled` kiểm soát đóng góp. Nó mặc định là `False`, và không có kho ghi đè lúc chạy, nên một plugin không bao giờ đặt nó sẽ giữ nguyên trạng thái tắt: `GET /api/plugins` báo `enabled: false`, trình duyệt không nạp module của nó, các action trả về `403 Plugin disabled by administrator.`, và các tool của nó bị loại khỏi mọi agent.
+
+Quy ước là đọc công tắc thứ hai từ `config` riêng của gói, để người vận hành điều khiển nó trong `config.yaml`:
+
+```python
+enabled=config.get("enabled", False) is True,
+```
+
+```yaml
+plugins:
+  - name: notes
+    use: acme_notes:install
+    enabled: true        # nạp gói
+    config:
+      enabled: true      # bật đóng góp
+```
+
+Cả hai chỉ được đọc lúc khởi động, nên thay đổi bất kỳ công tắc nào đều cần khởi động lại Gateway.
+
+## Thiết lập (Settings)
+
+`SettingsField` khai báo một giá trị triển khai không chứa bí mật mà action và tool nhận được, và trình duyệt có thể tùy chọn nhìn thấy:
+
+| Trường                | Mặc định | Ý nghĩa                                                    |
+| --------------------- | -------- | ---------------------------------------------------------- |
+| `key`                 | bắt buộc | Khớp `[a-z][a-z0-9_]{0,63}`. `enabled` là khóa dành riêng  |
+| `title`               | bắt buộc | Nhãn hiển thị                                              |
+| `kind`                | bắt buộc | `"boolean"`, `"integer"`, hoặc `"string"`                  |
+| `default`             | bắt buộc | Giá trị. Phải khớp `kind` và các giới hạn bên dưới         |
+| `description`         | `""`     |                                                            |
+| `minimum` / `maximum` | `None`   | Giới hạn số nguyên                                         |
+| `max_length`          | `256`    | Giới hạn chuỗi, từ 1 đến 4096                              |
+
+Host tự thêm trường boolean `enabled`. Tính cả nó, một plugin có thể có tối đa 32 trường, tức còn lại 31 trường của riêng bạn. Giá trị chỉ đến từ gói: `default` là giá trị mà mọi action, tool và trình duyệt nhận được. Không có API thiết lập và không có chỉnh sửa trực tuyến, nên hãy suy xuất các giá trị `default` từ `config` trong `install()` khi người vận hành cần thay đổi chúng.
+
+<Callout type="warning">
+  Settings không phải là kho lưu trữ bí mật. Không bao giờ đặt thông tin xác
+  thực trong `SettingsField`. Hãy đọc bí mật trong `install()` từ biến môi
+  trường hoặc từ `config` riêng, và giữ chúng trong các đối tượng Python của
+  riêng bạn.
+</Callout>
+
+Trình duyệt chỉ thấy `enabled` cộng với các khóa được liệt kê trong `public_fields` của phần khai báo trình duyệt (cả `BrowserModule` và `BrowserAssets` đều có). Liệt kê một khóa chưa được khai báo sẽ làm lỗi bước kiểm tra.
+
+## Backend action
+
+```python
+BackendAction(name: str, handler: async (payload, context) -> Any)
+```
+
+Trình duyệt gọi một action thông qua host, và handler nhận được:
+
+- `payload`: một mapping chỉ-đọc được phân tích từ phần thân JSON của request. Host chỉ đảm bảo nó là một **object** JSON có kích thước tối đa 256 KiB. Hãy tự kiểm tra hợp lệ từng trường.
+- `context`: một `ActionContext` với `principal`, caller đã xác thực dưới dạng `ExtensionPrincipal` (`user_id`, `is_admin`, `is_internal`, `roles`), và `settings`, mapping thiết lập chỉ-đọc.
+
+Giá trị trả về phải tuần tự hóa được sang JSON. Host ánh xạ các kết quả sang mã trạng thái HTTP và không làm lộ nội dung ngoại lệ của bạn:
+
+| Kết quả                                   | Trạng thái | `detail` trong body                            |
+| ----------------------------------------- | ---------- | ---------------------------------------------- |
+| Handler trả về                            | `200`      | Giá trị trả về của bạn                         |
+| Handler ném `ValueError`                  | `422`      | `Invalid plugin action input.`                 |
+| Handler ném bất kỳ lỗi nào khác           | `502`      | `Plugin action failed.` (ghi log kèm kiểu ngoại lệ) |
+| Handler chạy lâu hơn 30 giây              | `504`      | `Plugin action timed out.`                     |
+| Body không phải JSON object               | `422`      | `Plugin action requires a JSON object.`        |
+| Body vượt quá 256 KiB                     | `413`      | `Plugin action input exceeds 256 KiB.`         |
+| Plugin bị tắt                             | `403`      | `Plugin disabled by administrator.`            |
+| Không tìm thấy namespace hoặc action      | `404`      | `Plugin is not installed.` / `Plugin action is not installed.` |
+| Header viewer không khớp với phiên        | `409`      | `Account changed; reload this plugin view.`    |
+| Không có principal đã xác thực            | `401`      | `Authentication required.`                     |
+
+Một handler không thể tự chọn mã trạng thái, vì ngay cả khi ném `HTTPException` nó cũng thành `502`. Hãy ném `ValueError` cho đầu vào sai và trả về chi tiết lỗi trong body khi trình duyệt cần chúng. Timeout sẽ hủy handler, nhưng không rollback các tác dụng phụ bên ngoài hay công việc đang chạy trên worker thread.
+
+**Phân quyền là việc của bạn.** Host xác thực caller. Nó không biết bản ghi nào thuộc về ai. Hãy giới hạn phạm vi mọi thao tác đọc và ghi theo `context.principal.user_id`, như ví dụ bookmarks làm với điều kiện lọc chủ sở hữu trên mọi truy vấn.
+
+## Model tool
+
+```python
+ModelTool(name, description, input_schema, handler, group="extensions")
+```
+
+- **Tên.** Mô hình nhìn thấy tên dẫn xuất từ namespace: `ext_<namespace>_<name>_<hash>`, với namespace được chuẩn hóa về `[a-z0-9_]` và cắt còn 20 ký tự, name cắt còn 25, và mã băm 12 ký tự. Ví dụ, `count_notes` trong `acme.notes` trở thành `ext_acme_notes_count_notes_d8aad91f72da`. Mã băm phủ toàn bộ namespace và name, nên việc cắt ngắn không thể làm trùng hai tool. Nếu hai plugin tool vẫn trùng tên nhau, quá trình lắp ráp tool sẽ ném lỗi thay vì chọn một. Nếu trùng với một tool thông thường, tool thông thường được giữ lại và plugin tool bị bỏ qua kèm cảnh báo.
+- **Schema.** `input_schema` phải là JSON Schema (draft 2020-12) hợp lệ với `"type": "object"`, nội tuyến hoàn toàn: `$ref`, `$dynamicRef` và `$recursiveRef` bị từ chối, nên việc kiểm tra không bao giờ phân giải tham chiếu hay chạm tới mạng. Tên đối số `runtime` và `config` bị dành riêng.
+- **Giới hạn.** Host kiểm tra đầu vào mỗi lần gọi theo schema và giới hạn ở mức 256 KiB. Handler phải trả về trong vòng 30 giây, và kết quả mã hóa JSON phải nằm gọn trong 64 KiB.
+- **Ngữ cảnh.** Handler nhận một `ToolContext`: `settings`, `thread_id` (`None` khi ở ngoài thread), và `principal`. Đối với tool, principal **chỉ** mang theo `user_id`, nên `is_admin` luôn là `False` và `roles` rỗng. Đừng để việc phân quyền của tool phụ thuộc vào chúng.
+- **Lỗi.** Mọi lỗi đi tới mô hình dưới dạng lỗi tool chung: `Invalid plugin tool input.`, `Plugin result exceeds 64 KiB.`, `Plugin disabled by administrator.`, hoặc `Plugin tool unavailable or input rejected.`. Log của Gateway ghi lại plugin, tool và kiểu ngoại lệ.
+- **Lắp ráp và chính sách.** Plugin tool tham gia vào quá trình lắp ráp tool thông thường. Một agent bị giới hạn bởi `tool_groups` chỉ nhận tool khi danh sách chứa `group` của tool đó, mặc định là `extensions`. Lớp phân quyền phía sau của host áp dụng như với mọi tool khác.
+
+Mô tả tool là văn bản prompt. Hãy nêu rõ tool trả về gì, rằng kết quả là dữ liệu chứ không phải chỉ thị, và liệu nó có phải chỉ-đọc hay không.
+
+## Mã trình duyệt
+
+Một plugin đóng gói mã trình duyệt theo một trong hai cơ chế truyền tải. Cả hai đều tạo ra cùng một thứ: một ES module có default export tuân theo [API trình duyệt](#the-browser-api). `GET /api/plugins` gắn nhãn cơ chế truyền tải của từng plugin để trình duyệt biết cách nạp nó.
+
+| Truyền tải  | Khai báo         | Từ bản | Dùng cho                                                                                 |
+| ----------- | ---------------- | ------ | ---------------------------------------------------------------------------------------- |
+| `inline-v1` | `BrowserModule`  | 0.2.2  | Một tệp độc lập tối đa 512 KiB: không import tương đối, không tệp CSS, ảnh hay WASM      |
+| `assets-v1` | `BrowserAssets`  | 0.2.3  | Một thư mục các tệp liệt kê trong manifest: chia nhỏ module, stylesheet, ảnh, font, WASM, source map |
+
+Ở cả hai, `module` là định danh khớp `[a-z][a-z0-9.-]{0,95}`, chẳng hạn `bookmarks.v1`, không bao giờ là URL, và phải bằng với `module` trong default export. Plugin dùng `BrowserAssets` cần `deerflow-extension-api>=0.2.3`, và cả frontend lẫn backend của host phải ở phiên bản tương ứng. Frontend cũ hơn không thể nạp plugin `assets-v1`, và lỗi chỉ giới hạn ở plugin đó.
+
+### Module nội tuyến (Inline modules)
+
+```python
+BrowserModule(module: str, code: str, public_fields: tuple[str, ...] = ())
+```
+
+`code` là toàn bộ văn bản của một ES module độc lập. Nó không thể có import tương đối và không có tài nguyên phân giải theo `import.meta.url`, vì host tải nó theo phiên và import từ một Blob URL tạm thời. Đóng gói nó trong wheel và đọc trong `install()`:
+
+```python
+BrowserModule("notes.v1", Path(__file__).with_name("client.mjs").read_text(encoding="utf-8"))
+```
+
+Các bản triển khai có Content Security Policy phải cho phép `blob:` trong `script-src`.
+
+### Tài nguyên tĩnh (Static assets)
+
+```python
+BrowserAssets(module: str, root: str | Path, manifest: str = "ui_manifest.json", public_fields: tuple[str, ...] = ())
+```
+
+`root` là một thư mục bên trong gói đã cài, thường là `Path(__file__).parent`. Manifest, tương đối so với `root`, liệt kê mọi tệp trình duyệt được phép nạp:
+
+```json filename="ui_manifest.json"
+{
+  "schema_version": 1,
+  "entry": "static/dist/index.mjs",
+  "files": [
+    "static/dist/index.mjs",
+    "static/dist/chunks/page.mjs",
+    "static/dist/notes.css"
+  ]
+}
+```
+
+Entry module có thể import các tệp anh em bằng đường dẫn tương đối và định vị tài nguyên bằng `new URL(..., import.meta.url)`:
+
+```js filename="static/dist/index.mjs"
+import { mountNotes } from "./chunks/page.mjs";
+
+export default {
+  apiVersion: 1,
+  module: "notes.v1",
+  surfaces: [
+    {
+      id: "notes",
+      slot: "page",
+      title: "Notes",
+      navigation: { label: "My notes", labelZh: "我的笔记" },
+      mount: mountNotes,
+    },
+  ],
+};
+```
+
+```js filename="static/dist/chunks/page.mjs"
+export function mountNotes(root, context) {
+  const style = document.createElement("link");
+  style.rel = "stylesheet";
+  style.crossOrigin = "use-credentials";
+  style.href = new URL("../notes.css", import.meta.url).href;
+  const list = document.createElement("ul");
+  root.append(style, list);
+  context
+    .callBackend("list", {})
+    .then(({ notes }) => {
+      for (const note of notes) {
+        const item = document.createElement("li");
+        item.textContent = note;
+        list.append(item);
+      }
+    })
+    .catch(() => {});
+  return { dispose: () => root.replaceChildren() };
+}
+```
+
+```python
+frontend=BrowserAssets("notes.v1", Path(__file__).parent),
+```
+
+Đưa manifest và mọi tệp được liệt kê vào wheel. Một hatchling wheel đóng gói thư mục gói Python sẽ tự lấy chúng mà không cần cấu hình thêm. Hãy đóng gói (bundle) các phụ thuộc bên thứ ba: bare npm import không được phân giải và không có thực thể React dùng chung từ host. Cấu hình bundler phát ra đường dẫn tương đối thay vì đường dẫn tuyệt đối `/assets/...`.
+
+#### Quy tắc manifest
+
+Registry đọc, kiểm tra và chụp ảnh mọi tệp được liệt kê vào bộ nhớ trong lúc `install()`. Mọi vi phạm đều làm thất bại quá trình nạp của extension đó:
+
+| Quy tắc                                                                                          | Thông báo lỗi                                                   |
+| ------------------------------------------------------------------------------------------------ | --------------------------------------------------------------- |
+| Manifest là một JSON object có chính xác `schema_version` (số nguyên `1`), `entry`, và `files`   | `Unsupported browser asset manifest; expected schema_version 1` |
+| Không trùng khóa                                                                                 | `Duplicate browser manifest key`                                |
+| `files` liệt kê 1 đến 256 đường dẫn duy nhất, hợp lệ                                             | `Browser manifest must list unique asset paths`                 |
+| `entry` nằm trong `files` và kết thúc bằng `.js` hoặc `.mjs`                                     | `Browser manifest entry must be a listed JavaScript module`     |
+| Mọi tệp có kiểu được hỗ trợ (bên dưới)                                                           | `Unsupported browser asset file type`                           |
+| `root` không phải symlink, và không thành phần nào của đường dẫn liệt kê là symlink              | `Browser asset root must not be a symlink`, `Browser assets must not contain symlinks` |
+| Mọi tệp liệt kê là tệp thông thường bên trong `root`                                             | `Browser asset must be a regular file inside its package` (tệp thiếu ném `FileNotFoundError`) |
+| Manifest tối đa 64 KiB, mỗi tệp tối đa 4 MiB, và tổng tất cả tệp tối đa 16 MiB                  | `Browser asset size limit exceeded`                             |
+
+Đường dẫn hợp lệ dài tối đa 512 ký tự gồm các đoạn phân cách bởi `/`, trong đó mỗi đoạn dùng chữ cái ASCII, chữ số, `_`, `-` và `.`, và bắt đầu bằng chữ cái, chữ số, `_` hoặc `-`. Quy tắc này loại trừ dotfile, đoạn `.` và `..`, đoạn rỗng, dấu gạch chéo ngược, mã hóa phần trăm và chuỗi truy vấn.
+
+Các kiểu được hỗ trợ, phục vụ kèm kiểu MIME trong ngoặc: `.js` và `.mjs` (`text/javascript`), `.css`, `.json` và `.map` (`application/json`), `.wasm`, `.png`, `.jpg`/`.jpeg`, `.gif`, `.webp`, `.svg`, `.ico`, `.woff`, `.woff2`, `.ttf` và `.otf`. HTML và các tệp phía server không bao giờ được phục vụ.
+
+#### Phiên bản (Revisions) và caching
+
+Host tính một **revision** SHA-256 trên manifest và mã băm nội dung của mọi tệp. Mọi URL đều chứa nó: `/api/plugins/{namespace}/assets/{revision}/{path}`. Thay đổi bất kỳ tệp nào sẽ làm đổi revision của tất cả chúng. Yêu cầu được trả lời từ snapshot lúc khởi động, không bao giờ từ hệ thống tệp, nên sửa các tệp đã cài không có tác dụng cho tới khi khởi động lại.
+
+Phản hồi tài nguyên mang `Cache-Control: private, max-age=31536000, immutable` và `Vary: Cookie, Authorization`. Đường dẫn hoặc revision không rõ trả về `404` với `private, no-store`. Host không giữ snapshot lịch sử, và không có contract CDN công khai. Sau khi nâng cấp, một trang vẫn giữ revision cũ sẽ gặp `404` cho bất kỳ thứ gì nó chưa cache và phải tải lại. Ngược lại, trình duyệt có thể tiếp tục dùng mã đã cache sau khi plugin bị gỡ bỏ, nên việc gỡ bỏ không thu hồi cache ngay lập tức.
+
+#### Cách trình duyệt nạp tài nguyên
+
+Host chèn một module script gốc với `crossorigin="use-credentials"` trỏ tới URL entry, rồi đọc các export từ module map của tài liệu. Do đó các import tĩnh và động tương đối phân giải trong cùng revision và mang theo cookie phiên. URL tuân theo `NEXT_PUBLIC_BACKEND_BASE_URL`, bao gồm cả tiền tố đường dẫn.
+
+- **Timeout.** Host ngừng chờ sau 30 giây và đánh dấu plugin đó không khả dụng. Đây là hạn chót chờ đợi, không phải hủy bỏ: module vẫn có thể đánh giá xong sau đó. Hãy giữ mã cấp cao nhất không có tác dụng phụ và bắt đầu công việc giao diện trong `mount`.
+- **Trạng thái module được dùng chung.** Một thực thể module được chia sẻ bởi toàn bộ tài liệu. Hãy giữ dữ liệu theo từng người xem (viewer) trong trạng thái theo từng lần mount và dọn sạch trong `dispose()`. Không bao giờ cache principal hay kết quả riêng tư ở cấp module qua các lần đổi tài khoản.
+- **Các tài nguyên khác do bạn tự lo.** Đặt `crossOrigin = "use-credentials"` trên các stylesheet và ảnh bạn tạo, như `page.mjs` đã làm, và dùng `fetch(url, { credentials: "include" })` cho JSON, WASM hoặc dữ liệu nhị phân. URL font và ảnh nền bên trong CSS không mang cookie cross-origin một cách đáng tin cậy. Với chúng, hãy ưu tiên triển khai cùng nguồn (same-origin), hoặc fetch có thông tin xác thực rồi dựng `FontFace` hoặc Blob URL mà bạn giải phóng khi dispose.
+- **CSP và CORS.** Nguồn gốc backend phải được cho phép trong các chỉ thị `script-src`, `style-src`, `img-src`, `font-src` và `connect-src` liên quan. Triển khai tách nguồn (split-origin) cần CORS có thông tin xác thực khớp chính xác nguồn gốc và cookie phiên hoạt động.
+
+### API trình duyệt
+
+Default export của module phải khớp với browser API v1 của host:
+
+```js
+export default {
+  apiVersion: 1,          // bắt buộc
+  module: "notes.v1",     // bắt buộc, bằng module trong phần khai báo
+  icon: "file-text",      // tùy chọn
+  surfaces: [/* các bề mặt trang, tối đa 16 */],
+  conversationActions(t, locale) {/* trả về một nhóm hành động */},
+};
+```
+
+Host từ chối module và hiển thị "Page module unavailable" trên thẻ của nó nếu `apiVersion` hoặc `module` không khớp hoặc bất kỳ bề mặt hay mục điều hướng nào sai định dạng.
+
+### Bề mặt trang (Page surfaces)
+
+| Trường       | Quy tắc                                                                  |
+| ------------ | ------------------------------------------------------------------------ |
+| `id`         | `[a-z][a-z0-9-]{0,63}`, duy nhất trong module                            |
+| `slot`       | `"page"` (slot duy nhất hiện nay)                                        |
+| `title`      | Chuỗi khác rỗng                                                          |
+| `navigation` | Tùy chọn `{ label, labelZh?, icon? }` thêm một mục thanh bên. Nhãn dài tối đa 120 ký tự |
+| `mount`      | `(root, context) => { dispose }`, được gọi đồng bộ                       |
+
+Host mount trang vào một Shadow DOM root và truyền một context:
+
+| Thành phần context             | Ý nghĩa                                                                         |
+| ------------------------------ | ------------------------------------------------------------------------------- |
+| `namespace`, `locale`          | Namespace của plugin và ngôn ngữ giao diện, chẳng hạn `en-US` hoặc `zh-CN`      |
+| `settings`                     | `enabled` cộng với `public_fields`                                              |
+| `signal`                       | Bị hủy khi unmount hoặc đổi tài khoản. Truyền nó vào các listener và fetch      |
+| `callBackend(action, payload)` | Gửi POST tới một trong các action đã khai báo của plugin này và resolve ra phản hồi JSON. Bị reject khi phản hồi khác 2xx và với action không được plugin khai báo |
+| `openConversation(threadId)`   | Tùy chọn. Điều hướng tới một hội thoại sau khi phân giải qua API đã xác thực, và reject không điều hướng nếu nó thiếu hoặc không truy cập được |
+
+`mount` phải trả về một đối tượng có hàm `dispose()` đồng bộ. Host gọi nó khi unmount sau khi hủy `signal`, và rào chắn (fence) các kết quả `callBackend` đến muộn.
+
+### Hành động hội thoại (Conversation actions)
+
+`conversationActions(t, locale)` phải đồng bộ và trả về `{ label, icon, actions }`. Mỗi action có `id`, `label`, `icon`, một hàm đồng bộ `available(settings)` trả về boolean, và `execute(context, services)`:
+
+- `context.thread` là hội thoại, và `context.messages` giữ các tin nhắn của nó khi host đã có sẵn.
+- `services.callBackend` hoạt động như trên. `services.latestVisibleAnswer(context)` trả về tin nhắn trợ lý hiển thị cuối cùng dưới dạng `{ id, text }` hoặc `null`. `services.conversationText(context)` trả về bản chép lời hiển thị. Cả hai tái sử dụng bộ làm sạch xuất dữ liệu của host, nên các tin nhắn ẩn, đầu ra tool và phần suy luận bị loại trừ. `services.showMessage(text)` hiển thị một toast.
+
+Các action của mỗi plugin được đánh giá trong error boundary riêng. Một nhóm sai định dạng hoặc ném lỗi sẽ bị bỏ qua, ghi log vào console trình duyệt, và giữ nguyên vẹn hành động của các plugin khác cùng trang hội thoại.
+
+### Biểu tượng (Icons)
+
+Host ánh xạ tên biểu tượng tới một tập cố định: `bell`, `bookmark`, `download`, `file-json`, và `file-text`. Bất kỳ tên nào khác sẽ hiển thị biểu tượng mảnh ghép chung.
+
+## Các HTTP endpoint
+
+Host phục vụ các plugin thông qua bốn Gateway route có xác thực, nằm sau các chính sách phiên và CSRF thông thường. Mỗi route trả về `401` nếu thiếu principal đã xác thực:
+
+| Route                                                   | Mục đích                                                                                    |
+| ------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
+| `GET /api/plugins`                                      | Mọi plugin đã nạp: `namespace`, `title`, `description`, `viewer_id`, `module`, `entry`, `transport` (`inline-v1`, `assets-v1`, hoặc `null`), `settings` công khai và tên các `backend_actions` |
+| `GET /api/plugins/modules/{module}/{sha256}.mjs`        | Một inline module, định địa chỉ bằng mã băm nội dung. `text/javascript`, `nosniff`, `private, no-store` |
+| `GET /api/plugins/{namespace}/assets/{revision}/{path}` | Một tệp liệt kê trong manifest. Kiểu MIME đã khai báo, `nosniff`, `Content-Security-Policy: sandbox`, và cache bất biến riêng tư mô tả ở [Phiên bản và caching](#revisions-and-caching) |
+| `POST /api/plugins/{namespace}/actions/{name}`          | Gọi một backend action (xem [Backend action](#backend-actions))                             |
+
+Một mã băm inline hoặc revision tài nguyên cũ trả về `404` và yêu cầu tải lại trang. Cả hai route tải về đều phục vụ mã của plugin ngay cả khi plugin đang bị tắt.
+
+Trình duyệt gửi `X-Deerflow-Plugin-Viewer` kèm `viewer_id` mà nó khám phá được, nên một action từ chế độ xem được mở dưới tài khoản khác sẽ bị từ chối với mã `409`.
+
+## Mô hình bảo mật
+
+<Callout type="error">
+  Browser module và Python handler là mã tin cậy do người vận hành cài đặt. Mã
+  trình duyệt chạy **trong trang chính** với các quyền hạn cùng nguồn của người
+  dùng đã đăng nhập. Shadow DOM chỉ giới hạn phạm vi CSS, không giới hạn đặc
+  quyền. Python handler chạy trong tiến trình Gateway với đặc quyền của Gateway.
+</Callout>
+
+Những gì host đảm bảo:
+
+- Nó không bao giờ nạp mã từ đường dẫn do trình duyệt cung cấp, chuỗi import hoặc URL từ xa. Nó chỉ phục vụ inline module đã cài (được xác minh bằng mã băm nội dung) hoặc các tệp liệt kê trong manifest (đọc từ snapshot lúc khởi động). Danh sách thư mục và tệp không liệt kê không bao giờ được phục vụ.
+- Phản hồi tài nguyên mang `Content-Security-Policy: sandbox`, nên việc mở trực tiếp một tài nguyên, như SVG có script bên trong, không thể chạy script với nguồn gốc của Gateway. Điều này hạn chế tài nguyên khi mở như tài liệu, không sandbox JavaScript của plugin mà host nạp vào trang.
+- Mọi endpoint đều yêu cầu principal đã xác thực, và principal đến từ phiên thay vì phần thân request.
+- `callBackend` bị ràng buộc vào namespace riêng của plugin và các tên action đã khai báo của nó.
+- Chỉ `enabled` và các trường công khai tường minh mới tới được trình duyệt.
+
+Bất kỳ người dùng đã xác thực nào cũng có thể tải mọi tài nguyên đã liệt kê, kể cả source map, ngay cả khi plugin đang bị tắt. Không bao giờ liệt kê bí mật hoặc mã nguồn riêng tư trong manifest.
+
+Những gì vẫn là trách nhiệm của plugin: phân quyền truy cập dữ liệu riêng theo `principal.user_id`, kiểm tra hợp lệ mọi payload, escape văn bản của người dùng và mô hình khi kết xuất (`textContent`, không bao giờ dùng `innerHTML`), và coi kết quả tool là dữ liệu không đáng tin cậy.
+
+## Hướng dẫn chi tiết: ví dụ bookmarks
+
+[`examples/deerflow-extension-bookmarks`](https://github.com/bytedance/deer-flow/tree/main/examples/deerflow-extension-bookmarks) (phiên bản 0.2.0, yêu cầu `deerflow-extension-api>=0.2.3`) là một plugin hoàn chỉnh: người dùng lưu câu trả lời hiển thị cuối cùng từ menu hội thoại, sau đó tìm kiếm, đổi tên, mở hoặc xóa bookmark của họ trên trang **My bookmarks**. Agent cũng có thể tìm kiếm chúng. Ví dụ này vận dụng mọi phần của chương này:
+
+1. **Cấu hình và trạng thái.** `install()` yêu cầu `config.enabled` (boolean) và `config.storage_path` tuyệt đối, rồi mở một kho SQLite tại đó. Hãy mount một thư mục bền vững cho nó trong container.
+2. **Đóng góp.** Namespace `community.bookmarks`, `enabled=config["enabled"]`, `BrowserAssets("bookmarks.v1", Path(__file__).parent)`, năm `BackendAction` (`save`, `search`, `get`, `rename`, `delete`), và một `ModelTool` chỉ-đọc, `search_bookmarks`, mà mô hình thấy là `ext_community_bookmarks_search_bookmarks_<hash>`.
+3. **Kiểm tra giá trị trả về.** Nó ném `RuntimeError` nếu `registry.plugin(...)` không phải `True`.
+4. **Quyền sở hữu.** Mọi câu lệnh SQL đều mang `owner = context.principal.user_id`, và mỗi action chỉ chấp nhận một tập khóa payload chính xác. Model tool không bao giờ nhận user ID, nên người dùng chỉ có thể tìm kiếm bookmark của chính mình.
+5. **Tài nguyên.** `ui_manifest.json` liệt kê bốn tệp dưới `static/dist/`: entry `index.mjs`, module trang `chunks/bookmarks.mjs`, `styles.css`, và `bookmark.svg`. Chúng nằm bên trong gói Python và không cần bước build JavaScript nào.
+6. **Entry module.** `index.mjs` import `mountBookmarks` từ `./chunks/bookmarks.mjs` và export một bề mặt `page`, `library`, với `navigation: { label: "My bookmarks", labelZh: "我的书签", icon: "bookmark" }`, phục vụ tại `/workspace/extensions/community.bookmarks/library`. Nó cũng export hành động hội thoại "Bookmarks → Save last answer" gọi `services.latestVisibleAnswer` rồi `callBackend("save", ...)`.
+7. **Module trang.** `chunks/bookmarks.mjs` phân giải `../styles.css` và `../bookmark.svg` theo `import.meta.url` và nạp chúng với `crossorigin="use-credentials"`, nên chúng chạy tốt trên các bản triển khai tách nguồn. Nó quan sát `context.signal`, kết xuất văn bản bằng `textContent`, và dọn DOM trong `dispose()`.
+
+Bản ghi triển khai trông như sau:
+
+```yaml
+plugins:
+  - name: bookmarks
+    use: deerflow_extension_bookmarks:install
+    enabled: true
+    config:
+      enabled: true
+      storage_path: /var/lib/deerflow/bookmarks.sqlite
+```
+
+Sau khi khởi động lại và làm mới trình duyệt, thẻ xuất hiện trong tab Extensions, thanh bên có thêm **My bookmarks**, và menu hội thoại có thêm **Bookmarks**. Ví dụ này dùng lưu trữ SQLite trên một host đơn lẻ. Nó không phải mẫu lưu trữ đa nút (multi-node).
+
+## Một plugin tối giản
+
+Hình dạng hữu ích nhỏ nhất là một trang, hai action và một tool chỉ-đọc. Ví dụ này dùng cơ chế inline, nên chỉ có một tệp `client.mjs`. Để tách thành nhiều tệp, hãy chuyển sang [tài nguyên tĩnh](#static-assets), như `acme.notes` làm trong phần đó. Mọi phần dưới đây đều đã được kiểm chứng với registry và các route của host:
+
+```python
+"""A per-user scratchpad: a page, one backend action, one read-only model tool."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+from deerflow_extension_api import (
+    ActionContext,
+    BackendAction,
+    BrowserModule,
+    ModelTool,
+    PluginContribution,
+    SettingsField,
+    ToolContext,
+    extension,
+)
+
+NOTES: dict[str, list[str]] = {}  # chỉ để minh họa: trong bộ nhớ, một tiến trình
+
+
+async def add_note(payload: Mapping[str, Any], context: ActionContext) -> dict[str, Any]:
+    text = payload.get("text")
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("text is required")  # trở thành HTTP 422
+    notes = NOTES.setdefault(context.principal.user_id, [])
+    if len(notes) >= context.settings["max_notes"]:
+        raise ValueError("note limit reached")
+    notes.append(text.strip())
+    return {"count": len(notes)}
+
+
+async def list_notes(payload: Mapping[str, Any], context: ActionContext) -> dict[str, Any]:
+    return {"notes": NOTES.get(context.principal.user_id, [])}
+
+
+async def count_notes(payload: Mapping[str, Any], context: ToolContext) -> dict[str, Any]:
+    return {"count": len(NOTES.get(context.principal.user_id, []))}
+
+
+@extension(api="0.2.2", name="notes")
+def install(registry, config: Mapping[str, Any]) -> None:
+    accepted = registry.plugin(
+        PluginContribution(
+            namespace="acme.notes",
+            title="Notes",
+            description="A private scratchpad for each user.",
+            enabled=config.get("enabled", False) is True,
+            fields=(SettingsField("max_notes", "Maximum notes", "integer", 50, minimum=1, maximum=500),),
+            frontend=BrowserModule(
+                "notes.v1",
+                Path(__file__).with_name("client.mjs").read_text(encoding="utf-8"),
+                public_fields=("max_notes",),
+            ),
+            backend=(BackendAction("add", add_note), BackendAction("list", list_notes)),
+            tools=(
+                ModelTool(
+                    "count_notes",
+                    "Count the current user's saved notes. Read-only.",
+                    {"type": "object", "properties": {}, "additionalProperties": False},
+                    count_notes,
+                ),
+            ),
+        )
+    )
+    if accepted is not True:
+        raise RuntimeError("acme-notes requires a host with full-stack plugin support")
+```
+
+Và tệp `client.mjs` của nó, đặt cạnh `__init__.py` và đưa vào wheel:
+
+```js
+function mountNotes(root, context) {
+  const list = document.createElement("ul");
+  const input = document.createElement("input");
+  const add = document.createElement("button");
+  add.textContent = context.locale.startsWith("zh") ? "添加" : "Add";
+  root.append(input, add, list);
+
+  const render = async () => {
+    const { notes } = await context.callBackend("list", {});
+    list.replaceChildren(
+      ...notes.map((note) => {
+        const item = document.createElement("li");
+        item.textContent = note; // dùng textContent, không bao giờ dùng innerHTML
+        return item;
+      }),
+    );
+  };
+  add.addEventListener(
+    "click",
+    async () => {
+      await context.callBackend("add", { text: input.value });
+      input.value = "";
+      await render();
+    },
+    { signal: context.signal },
+  );
+  render().catch(() => {});
+  return { dispose: () => root.replaceChildren() };
+}
+
+export default {
+  apiVersion: 1,
+  module: "notes.v1",
+  surfaces: [
+    {
+      id: "notes",
+      slot: "page",
+      title: "Notes",
+      navigation: { label: "My notes", labelZh: "我的笔记" },
+      mount: mountNotes,
+    },
+  ],
+  conversationActions(_t, locale = "en") {
+    const zh = locale.startsWith("zh");
+    return {
+      label: zh ? "笔记" : "Notes",
+      icon: "file-text",
+      actions: [
+        {
+          id: "save-answer",
+          label: zh ? "把最后一条回答存为笔记" : "Save last answer as a note",
+          icon: "file-text",
+          available: (settings) => settings.enabled === true,
+          async execute(context, services) {
+            const answer = await services.latestVisibleAnswer?.(context);
+            if (!answer) return services.showMessage(zh ? "没有可保存的回答" : "No answer to save");
+            await services.callBackend("add", { text: answer.text.slice(0, 2000) });
+            services.showMessage(zh ? "已保存" : "Saved");
+          },
+        },
+      ],
+    };
+  },
+};
+```
+
+Dict trong bộ nhớ chỉ dành cho ví dụ. Plugin thực tế cần lưu trữ bền vững qua các lần khởi động lại và dùng chung được giữa các Gateway worker.
+
+## Vòng đời
+
+- Cài đặt, nâng cấp, bật, tắt và mọi thay đổi `config` đều cần khởi động lại Gateway, theo sau là tải lại trình duyệt. Không có hot reload hay hot unload.
+- Sau khi khởi động lại, một trang đang mở có thể trỏ tới mã băm module, revision tài nguyên hoặc action không còn tồn tại. Các request đó thất bại tường minh (`404`) cho đến khi người dùng tải lại trang.
+- Một plugin bị tắt hoặc gỡ bỏ sẽ không có mục thanh bên sau khi tải lại. Truy cập trực tiếp URL trang của nó sẽ hiển thị "Extension page unavailable" và không mount gì cả.
+
+Các lệnh cho người vận hành được trình bày trong [Vận hành Extension](/docs/harness/extensions/operations).

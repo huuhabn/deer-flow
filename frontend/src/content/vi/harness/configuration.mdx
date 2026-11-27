@@ -1,0 +1,183 @@
+---
+title: Cấu hình
+description: "Hệ thống cấu hình của DeerFlow được thiết kế xoay quanh một mục tiêu: mọi hành vi có ý nghĩa đều phải biểu diễn được trong tệp cấu hình, không mã hóa cứng trong ứng dụng. Điều này giúp việc triển khai có thể tái lập, kiểm toán và dễ dàng tùy biến theo từng môi trường."
+---
+
+import { Callout } from "nextra/components";
+
+# Cấu hình
+
+<Callout type="info" emoji="⚙️">
+  Mọi hành vi của DeerFlow Harness đều được điều khiển bởi <code>config.yaml</code>.
+  Một tệp duy nhất kiểm soát những model nào khả dụng, sandbox chạy ra sao,
+  công cụ nào được nạp và từng hệ thống con hoạt động như thế nào.
+</Callout>
+
+Hệ thống cấu hình của DeerFlow được thiết kế xoay quanh một mục tiêu: mọi hành vi có ý nghĩa đều phải biểu diễn được trong tệp cấu hình, không mã hóa cứng trong ứng dụng. Điều này giúp việc triển khai có thể tái lập, kiểm toán và dễ dàng tùy biến theo từng môi trường.
+
+## Vị trí tệp cấu hình
+
+DeerFlow phân giải `config.yaml` theo thứ tự ưu tiên sau:
+
+1. Đường dẫn được truyền tường minh vào `AppConfig.from_file(config_path)`.
+2. Biến môi trường `DEER_FLOW_CONFIG_PATH`.
+3. `backend/config.yaml` (tương đối so với thư mục backend).
+4. `config.yaml` tại thư mục gốc của repository.
+
+Nếu không có đường dẫn nào trong số này tồn tại, ứng dụng sẽ báo lỗi khi khởi động.
+
+Để sử dụng một vị trí tùy chỉnh:
+
+```bash
+export DEER_FLOW_CONFIG_PATH=/path/to/my-config.yaml
+```
+
+## Nội suy biến môi trường
+
+Bất kỳ giá trị trường nào cũng có thể tham chiếu tới một biến môi trường bằng cú pháp `$VAR_NAME`:
+
+```yaml
+models:
+  - name: gpt-4o
+    api_key: $OPENAI_API_KEY
+```
+
+Cách này giữ các thông tin bí mật nằm ngoài chính tệp cấu hình. Biến sẽ được phân giải tại thời điểm chạy từ môi trường của tiến trình.
+
+## Trường `use`
+
+Nhiều mục cấu hình sử dụng trường `use:` để chỉ định lớp hoặc đối tượng Python cần khởi tạo. Định dạng như sau:
+
+```
+package.subpackage.module:ClassName
+```
+
+hoặc đối với các đối tượng cấp module:
+
+```
+package.subpackage.module:variable_name
+```
+
+Ví dụ:
+
+```yaml
+sandbox:
+  use: deerflow.sandbox.local:LocalSandboxProvider
+
+tools:
+  - name: web_search
+    group: web
+    use: deerflow.community.tavily.tools:web_search_tool
+    api_key: $TAVILY_API_KEY
+```
+
+Đây là mẫu thiết kế giúp DeerFlow đạt được khả năng cắm ghép linh hoạt (pluggability) mà không cần mã hóa cứng tham chiếu lớp.
+
+## Các trường bổ sung được truyền thẳng qua
+
+Đối với cấu hình model, `ModelConfig` sử dụng `pydantic ConfigDict(extra="allow")`. Điều này có nghĩa là bất kỳ trường bổ sung nào bạn thêm bên dưới một mục model đều được truyền trực tiếp vào hàm khởi tạo (constructor) của model. Nhờ vậy, các tùy chọn đặc thù của nhà cung cấp (như `extra_body`, `reasoning` hoặc các khóa timeout tùy chỉnh) có thể hoạt động mà không cần sửa đổi harness:
+
+```yaml
+models:
+  - name: my-model
+    use: langchain_openai:ChatOpenAI
+    model: gpt-4o
+    api_key: $OPENAI_API_KEY
+    some_provider_specific_option: value # passed through to ChatOpenAI constructor
+```
+
+## Phiên bản cấu hình
+
+`config.yaml` bao gồm trường `config_version` dùng để theo dõi phiên bản schema:
+
+```yaml
+config_version: 6
+```
+
+Khi schema thay đổi (thêm trường mới, đổi tên phần), số này sẽ được tăng lên. Nếu `config.yaml` cục bộ của bạn cũ hơn phiên bản hiện tại, hãy chạy:
+
+```bash
+make config-upgrade
+```
+
+Lệnh này sẽ gộp các trường mới từ `config.example.yaml` vào tệp `config.yaml` hiện có của bạn mà không ghi đè các tùy chỉnh trước đó.
+
+## Tham chiếu cấu hình theo module
+
+Bảng sau ánh xạ từng phần cấp cao nhất trong `config.yaml` tới trang tài liệu tương ứng:
+
+| Phần              | Mô tả                                                    | Tài liệu                                                 |
+| ----------------- | -------------------------------------------------------- | -------------------------------------------------------- |
+| `log_level`       | Mức ghi log (`debug`/`info`/`warning`/`error`)           | —                                                        |
+| `models`          | Các mô hình LLM khả dụng                                 | [Lead Agent](/docs/harness/lead-agent)                   |
+| `token_usage`     | Theo dõi token trên mỗi lượt gọi model                   | [Middleware](/docs/harness/middlewares)                 |
+| `tools`           | Các công cụ khả dụng cho agent                           | [Công cụ (Tools)](/docs/harness/tools)                   |
+| `tool_groups`     | Các nhóm công cụ được đặt tên                            | [Công cụ (Tools)](/docs/harness/tools)                   |
+| `tool_search`     | Nạp công cụ trì hoãn / theo nhu cầu                      | [Công cụ (Tools)](/docs/harness/tools)                   |
+| `sandbox`         | Nhà cung cấp sandbox và các tùy chọn                     | [Sandbox](/docs/harness/sandbox)                         |
+| `skills`          | Thư mục skills và đường dẫn trong container              | [Kỹ năng (Skills)](/docs/harness/skills)                 |
+| `skill_evolution` | Tạo kỹ năng do agent quản lý                             | [Kỹ năng (Skills)](/docs/harness/skills)                 |
+| `subagents`       | Thời gian chờ và số lượt tối đa của subagent             | [Subagent](/docs/harness/subagents)                      |
+| `acp_agents`      | Tích hợp các ACP agent bên ngoài                         | [Subagent](/docs/harness/subagents)                      |
+| `memory`          | Lưu trữ bộ nhớ xuyên phiên                               | [Bộ nhớ (Memory)](/docs/harness/memory)                  |
+| `summarization`   | Tóm tắt cuộc hội thoại                                   | [Middleware](/docs/harness/middlewares)                  |
+| `title`           | Tự động tạo tiêu đề cho thread                           | [Middleware](/docs/harness/middlewares)                  |
+| `database`        | Chế độ kênh checkpoint, nhịp snapshot và bộ nhớ đệm lịch sử | [Checkpoint và Kênh Delta](/docs/harness/checkpoints)    |
+| `checkpointer`    | Lưu trữ bền vững trạng thái thread                       | [Agents & Threads](/docs/application/agents-and-threads) |
+| `guardrails`      | Ủy quyền gọi công cụ                                     | —                                                        |
+| `stream_bridge`   | Cấu hình streaming                                       | —                                                        |
+| `uploads`         | Thiết lập tải tệp lên (trình chuyển đổi PDF)             | —                                                        |
+| `channels`        | Tích hợp kênh IM (Feishu, Slack, v.v.)                   | —                                                        |
+
+## Cấu hình tối thiểu để bắt đầu
+
+Một tệp `config.yaml` hợp lệ tối thiểu cần có ít nhất một model và một sandbox:
+
+```yaml
+config_version: 6
+
+models:
+  - name: gpt-4o
+    use: langchain_openai:ChatOpenAI
+    model: gpt-4o
+    api_key: $OPENAI_API_KEY
+    request_timeout: 600.0
+    max_retries: 2
+    supports_vision: true
+
+sandbox:
+  use: deerflow.sandbox.local:LocalSandboxProvider
+
+tools:
+  - name: web_search
+    group: web
+    use: deerflow.community.ddg_search.tools:web_search_tool
+  - name: web_fetch
+    group: web
+    use: deerflow.community.jina_ai.tools:web_fetch_tool
+  - name: ls
+    group: file:read
+    use: deerflow.sandbox.tools:ls_tool
+  - name: read_file
+    group: file:read
+    use: deerflow.sandbox.tools:read_file_tool
+  - name: write_file
+    group: file:write
+    use: deerflow.sandbox.tools:write_file_tool
+  - name: bash
+    group: bash
+    use: deerflow.sandbox.tools:bash_tool
+```
+
+Hãy bắt đầu từ `config.example.yaml` ở thư mục gốc của repository và bỏ chú thích (uncomment) các phần bạn cần.
+
+<Cards num={2}>
+  <Cards.Card
+    title="Hướng dẫn triển khai"
+    href="/docs/application/deployment-guide"
+  />
+  <Cards.Card
+    title="Cấu hình ứng dụng"
+    href="/docs/application/configuration"
+  />
+</Cards>

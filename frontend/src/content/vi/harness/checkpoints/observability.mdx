@@ -1,0 +1,119 @@
+---
+title: Khả năng quan sát
+description: Không có gì báo cáo chế độ checkpoint. Chương này trình bày những gì client có thể và không thể thấy, các dòng log và khung SSE mà một sự không khớp tạo ra, những gì người dùng trình duyệt thực sự thấy, các bộ đếm bộ nhớ đệm mà người vận hành có thể đọc, và cách xác định chế độ của một tiến trình đang chạy hoặc một thread.
+---
+
+import { Callout } from "nextra/components";
+
+# Khả năng quan sát
+
+## Không có gì phơi bày chế độ
+
+Chế độ checkpoint là trạng thái phía server. Cả chế độ lẫn tần suất snapshot đều không xuất hiện trong bất kỳ trường health, readiness, features, capabilities hay console nào, và không trường nào trong số chúng xuất hiện trong một response model, response header hay trường sự kiện.
+
+- Các đầu dò health và readiness chỉ kiểm tra khả năng kết nối tới backend. Không có route nào đọc `checkpoint_channel_mode` ngoại trừ ánh xạ lỗi của router threads.
+- Các header SSE tùy chỉnh duy nhất là `Cache-Control`, `Connection`, `X-Accel-Buffering` và `Content-Location`.
+- Gateway tiêu thụ chế độ chỉ ở phía server, vào `app.state.checkpoint_channel_mode` / `app.state.checkpoint_snapshot_frequency` và ngữ cảnh chạy. Không có gì tuần tự hóa nó ra ngoài.
+
+Không có trường nào để thăm dò cho câu hỏi "bản triển khai này có đang ở chế độ delta không?". Bạn suy ra nó từ metadata của một thread, từ mã `409` trên một route có cổng bảo vệ, hoặc từ bên trong tiến trình.
+
+## Những gì client có thể và không thể thấy
+
+Có hai khóa chế độ, và chỉ một trong số chúng có thể tới được client.
+
+| Khóa | Nơi được ghi | Trên đường truyền |
+| --- | --- | --- |
+| `INTERNAL_CHECKPOINT_MODE_KEY` = `"__deerflow_checkpoint_channel_mode"` | `config["configurable"]`, luôn luôn, cả hai chế độ | Không bao giờ. Chỉ phía server. |
+| `CHECKPOINT_MODE_METADATA_KEY` = `"deerflow_checkpoint_channel_mode"` | `config["metadata"]`, **chỉ** trong chế độ delta; bị xóa trong chế độ full | Có thể đi qua bên trong các đối tượng `metadata` của phản hồi |
+
+Vì dấu hiệu chỉ được ghi trong chế độ delta, một delta checkpoint đã lưu mang nó còn một full checkpoint đã lưu thì không; vắng mặt đồng nghĩa với full.
+
+Hai endpoint đọc dựng `metadata` phản hồi của chúng từ metadata của snapshot đã lưu trừ đi một danh sách lọc bỏ, và danh sách đó không chứa dấu hiệu chế độ hay `counters_since_delta_snapshot` của riêng LangGraph, nên cả hai đều có thể tới được client:
+
+| Endpoint | Nguồn `metadata` phản hồi |
+| --- | --- |
+| `GET /api/threads/{thread_id}` | `snapshot.metadata` trừ `created_at`, `updated_at`, `step`, `source`, `writes`, `parents` — nhưng chỉ khi không có hàng `threads_meta` nào tồn tại; nếu không, hàng trong store cung cấp `metadata` |
+| `POST /api/threads/{thread_id}/history` | `snapshot.metadata` của mỗi mục trừ cùng danh sách cộng với `run_durations` và khóa run-message-ids, sau đó `step` được thêm lại |
+
+Việc đi qua này bắt nguồn từ các danh sách lọc bỏ trong các handler; không có bài kiểm tra nào khẳng định dấu hiệu trên đường truyền, nên hãy coi nó là chi tiết triển khai chứ không phải hợp đồng.
+
+Các khung stream không mang chế độ. Payload của sự kiện SSE `metadata` chỉ là `{"run_id", "thread_id"}`, và payload của sự kiện SSE `error` là `{"message", "name"}`, trong đó `name` là tên lớp ngoại lệ.
+
+## Bề mặt log và stream
+
+Một vấn đề về chế độ tạo ra bằng chứng khác nhau tùy thuộc vào đường dẫn nào chạm phải nó.
+
+| Tình huống | Bề mặt | Văn bản nguyên văn |
+| --- | --- | --- |
+| Một phiên chạy gặp không khớp | log của run worker (`exc_info=True`) | `Run %s failed: %s` với văn bản không khớp làm `%s` |
+| Một phiên chạy gặp không khớp | bản ghi chạy / nội dung `/wait` / khung SSE `error` | `Thread requires delta mode; materialize and convert its checkpoints before using full mode.` |
+| Một phiên chạy gặp vi phạm yêu cầu khởi động lại | log của run worker (`exc_info=True`), bản ghi chạy, khung SSE `error` | `Run %s failed: %s` với `checkpoint_channel_mode is restart-required and cannot change in a running process` (hoặc cặp tương ứng `checkpoint_delta.snapshot_frequency`) làm `%s` |
+| Sử dụng ngữ cảnh gặp không khớp | log | `Failed to load checkpoint for context usage on thread %s` |
+| Regenerate không đọc được checkpoint mới nhất | log, sau đó HTTP 500 `detail` | `Failed to read latest checkpoint for regenerate thread %s` → `Failed to read latest checkpoint` |
+| Regenerate không liệt kê được lịch sử checkpoint | log, sau đó HTTP 500 `detail` | `Failed to list checkpoints for regenerate thread %s` → `Failed to inspect checkpoint history` |
+
+Các payload lỗi khác nhau theo route. Tạo phiên chạy **không** kiểm tra trước trên router threads: `POST /api/threads/{thread_id}/runs` trả về một bản ghi chạy `200` sau đó chuyển thành `status: error` với văn bản không khớp, `POST /runs/stream` trả về `200 text/event-stream` rồi một khung `event: error` với `{"message": ..., "name": "CheckpointModeMismatchError"}`, và `POST /runs/wait` trả về JSON `200` với `{"status": "error", "error": "<mismatch text>", "__error__": {"error": "RunError", "message": "<mismatch text>"}}`. Ngoại lệ là một thread có luồng run-event rỗng nhưng checkpoint head tồn tại: `ensure_checkpoint_history_seeded` tái tạo head đó bên trong `start_run`, nơi các lỗi chế độ không được ánh xạ, nên cùng sự không khớp trả về lỗi `500` thuần túy trước khi phiên chạy được tiếp nhận. Các route `/api/runs/*` không trạng thái dùng chung đường dẫn đó.
+
+Phản hồi wait vẫn là HTTP `200`. Python SDK gốc mặc định `raise_error=True` và ném ra ngoại lệ với `RunError: <mismatch text>` khi thấy `__error__`; truyền `raise_error=False` để nhận thân JSON và kiểm tra `status`, `error` và `__error__`.
+
+<Callout type="warning">
+  Bản thân cổng chế độ không ghi log gì cả. `checkpoint_mode.py` không có logger,
+  và router threads chuyển đổi các lỗi chế độ thành `HTTPException` mà không
+  ghi log, nên một lỗi `409` không để lại dòng log riêng nào. Bằng chứng nằm ở
+  bên gọi: dòng `Run %s failed: %s` của run worker, bản ghi chạy, hoặc
+  toast phía client.
+</Callout>
+
+## Những gì người dùng trình duyệt thấy
+
+UI hoàn toàn không có bề mặt chế độ: không huy hiệu, thiết lập, cột hay thông báo lỗi, và không có chuỗi i18n nào cho sự không khớp. Nhưng trang chat có gọi tới các route có cổng bảo vệ, nên lỗi vẫn hiển thị mà không nêu tên chế độ.
+
+- Trang chat tải lịch sử bền vững theo mặc định (`fetchStateHistory: { limit: 1 }`), gọi `POST /api/threads/{thread_id}/history`. Trên một delta thread được đọc bởi tiến trình chế độ full, đó là route `409`.
+- SDK biến phản hồi thành một `HTTPError` có thông điệp là `HTTP 409: <raw response body text>`; `409` nằm trong tập không thử lại của SDK, nên lỗi được ném ra ngay lập tức mà không thử lại.
+- Lỗi đó đi tới `onError` của stream, hiển thị một toast chứa thông điệp lỗi. Do đó người dùng thấy văn bản thô từ server, xấp xỉ:
+
+  ```
+  HTTP 409: {"detail":"Thread <thread_id>: Thread requires delta mode; materialize and convert its checkpoints before using full mode."}
+  ```
+
+  Cả hai nửa đều được kiểm chứng riêng lẻ (`HTTP 409: ` từ SDK, phần thân `detail` từ router); chuỗi ghép nối bản thân nó chưa được quan sát lúc chạy.
+- **Export** ở thanh bên gọi `getState()` → `GET /api/threads/{thread_id}/state` → `409`, nhưng một khối `catch {}` trống loại bỏ chi tiết và chỉ hiện toast `exportFailed` chung chung.
+- **Rename** gọi `updateState()` → `POST /api/threads/{thread_id}/state` → `409` → `toast.error(error.message ?? renameFailed)`, nên trên đường dẫn này chuỗi HTTPError thô có thể nổi lên.
+- Khôi phục khoảng trống stream (stream-gap recovery) bọc một lần `getState` thất bại thành `StreamReplayGapError`; lệnh `getState` nội bộ còn lại (ảnh chụp nhanh đầu vào khi kết nối lại) nuốt mọi lỗi không phải abort và trả về `undefined`.
+- Văn bản toast duy nhất có hơi hướng checkpoint trong UI, `Failed to load thread history.`, thuộc về route trang messages, không thuộc về route có cổng bảo vệ chế độ.
+
+## Các bộ đếm bộ nhớ đệm
+
+Bộ nhớ đệm lịch sử delta chỉ bọc saver trong chế độ delta trên đường dẫn Gateway (bất đồng bộ). `CachedHistorySaver.stats()` hợp nhất các bộ đếm của backend với hai bộ đếm của lớp bọc. Không có route HTTP nào phơi bày chúng; hãy đọc chúng nội tiến trình.
+
+| Bộ đếm | Ý nghĩa | Được báo cáo bởi |
+| --- | --- | --- |
+| `hits` | các lượt tra cứu lịch sử theo kênh được phục vụ từ bộ nhớ đệm | memory, redis |
+| `misses` | các lượt tra cứu phải tổ hợp hoặc duyệt | memory, redis |
+| `evictions` | các mục bị loại bỏ bởi giới hạn LRU | chỉ memory |
+| `entries` | số lượng mục đang được cache hiện tại | chỉ memory |
+| `compose_hits` | các cấp tổ tiên được phân giải bằng cách tổ hợp từ một tổ tiên ấm (mục đã cache hoặc cha mang snapshot) | lớp bọc |
+| `full_walks` | các lần dự phòng về lần duyệt riêng của saver thô bên trong (chuỗi lạnh ở ngân sách độ sâu, bộ nhớ đệm bị tắt hoặc không tìm thấy đích) | lớp bọc |
+
+Backend redis chỉ báo cáo `hits` và `misses`; `evictions` và `entries` của nó giữ ở `0`. `max_entries: 0` vô hiệu hóa bộ nhớ đệm đồng nhất, và một bộ nhớ đệm bị tắt đi thẳng qua saver thô mà không tổ hợp chút nào. Thay đổi bất kỳ trường `database.checkpoint_cache.*` nào đều cần khởi động lại trước khi một Gateway đang chạy báo cáo các bộ đếm khác, vì bộ nhớ đệm được dựng cùng checkpointer lúc khởi động; xem [Bộ nhớ đệm lịch sử](/docs/harness/checkpoints/history-cache).
+
+## Xác định chế độ
+
+### Một tiến trình đang chạy
+
+Chế độ là một biến toàn cục theo module được đóng băng lần đầu tiên tiến trình dựng một agent. `frozen_checkpoint_channel_mode()` trả về giá trị đã đóng băng hoặc `None`; `frozen_checkpoint_snapshot_frequency()` làm điều tương tự cho tần suất. Gateway ngoài ra còn lưu ảnh chụp nhanh khởi động tại `app.state.checkpoint_channel_mode` và `app.state.checkpoint_snapshot_frequency`.
+
+Không có gì in ra bất kỳ giá trị nào lúc khởi động. Trong thực tế:
+
+1. Đọc `database.checkpoint_channel_mode` (và `database.checkpoint_delta.snapshot_frequency`) từ `config.yaml`.
+2. Xác nhận tiến trình đã khởi động sau lần chỉnh sửa cuối cùng — một chỉnh sửa không kèm khởi động lại không có hiệu lực và thất bại ồn ào ngay khi một graph mới được dựng (xem [Khắc phục sự cố](/docs/harness/checkpoints/troubleshooting)).
+3. Hãy nhớ rằng mọi tiến trình dùng chung cơ sở dữ liệu checkpoint phải dùng cùng giá trị, và `configurable.__deerflow_checkpoint_channel_mode` do client cung cấp không thể thay đổi chế độ của một tiến trình.
+
+### Một thread
+
+Chế độ của một thread được ghi nhận trong các checkpoint đã lưu của nó:
+
+- Một delta checkpoint mang `deerflow_checkpoint_channel_mode: "delta"` trong metadata của nó; một full checkpoint thì không.
+- Metadata `counters_since_delta_snapshot` riêng của LangGraph là tín hiệu delta thứ hai.
+- Qua HTTP, dấu hiệu có thể đọc được từ các đối tượng `metadata` của `GET /api/threads/{thread_id}` (khi không có hàng `threads_meta` nào tồn tại) và của từng mục trong `POST /api/threads/{thread_id}/history`.
+- Hoặc mở thread trong một tiến trình bạn tin là `full`: một delta thread sẽ trả lời bằng `409`.

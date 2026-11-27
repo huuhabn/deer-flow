@@ -1,0 +1,55 @@
+---
+title: Cài đặt DeerFlow Harness
+description: DeerFlow Harness là Python SDK và nền tảng runtime để xây dựng các hệ thống Super Agent của riêng bạn.
+---
+
+import { Callout } from "nextra/components";
+
+# Cài đặt DeerFlow Harness
+
+<Callout type="info" emoji="📦">
+  Gói Python DeerFlow Harness sẽ được phát hành với tên <code>deerflow</code>.
+  Hiện tại gói này chưa được phát hành, vì vậy việc cài đặt đang ở trạng thái{" "}
+  <strong>Sắp ra mắt (Coming Soon)</strong>.
+</Callout>
+
+DeerFlow Harness là Python SDK và nền tảng runtime để xây dựng các hệ thống Super Agent của riêng bạn.
+
+Nếu bạn muốn kết hợp các agent với kỹ năng (skills), bộ nhớ (memory), công cụ (tools), sandbox và subagent ngay trong sản phẩm hoặc quy trình làm việc của mình, đây chính là thành phần của DeerFlow mà bạn sẽ xây dựng dựa trên đó.
+
+## Tên gói
+
+Tên gói sẽ là:
+
+```bash
+pip install deerflow
+```
+
+Gói này hiện chưa khả dụng công khai, nhưng đây là đường dẫn cài đặt mà tài liệu sẽ sử dụng sau khi gói được phát hành.
+
+## Trạng thái hiện tại
+
+Gói DeerFlow Harness hiện **sắp ra mắt**.
+
+Tại thời điểm này, mục này tồn tại để xác định điểm vào SDK (entry point) và định danh gói, trong khi quy trình phân phối công khai đang được hoàn thiện.
+
+## Những gì Harness sẽ mang lại cho bạn
+
+Harness được thiết kế cho các nhà phát triển muốn xây dựng hệ thống agent của riêng họ trên nền tảng mô hình runtime của DeerFlow.
+
+Nó sẽ cung cấp nền tảng cho:
+
+- xây dựng các agent xử lý tác vụ dài hạn (long-horizon agents),
+- kết hợp các năng lực runtime như bộ nhớ, công cụ, kỹ năng và subagent,
+- chạy agent với môi trường thực thi cô lập trong sandbox,
+- tùy biến hành vi của agent thông qua cấu hình và mã nguồn, và
+- tích hợp DeerFlow vào kiến trúc ứng dụng của riêng bạn.
+
+## Bước tiếp theo
+
+Trong khi chờ gói được phát hành, cách tốt nhất để hiểu về DeerFlow Harness là đọc các tài liệu về khái niệm và triển khai trong phần này.
+
+<Cards num={2}>
+  <Cards.Card title="Bắt đầu nhanh" href="/docs/harness/quick-start" />
+  <Cards.Card title="Cấu hình" href="/docs/harness/configuration" />
+</Cards>

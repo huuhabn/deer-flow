@@ -1,0 +1,98 @@
+---
+title: Subagent
+description: Subagent là một worker độc lập mà Lead Agent ủy thác một tác vụ con cho nó. Chương này trình bày vấn đề mà subagent giải quyết, luồng ủy thác diễn ra như thế nào, những gì subagent kế thừa và không kế thừa, cùng cách đọc tài liệu hướng dẫn này.
+asIndexPage: true
+---
+
+import { Callout } from "nextra/components";
+
+# Subagent
+
+<Callout type="info" emoji="👥">
+  Subagent là các worker chuyên biệt mà Lead Agent ủy thác các tác vụ con cho
+  chúng. Chúng chạy với ngữ cảnh được cô lập, giúp cuộc hội thoại chính luôn gọn
+  gàng trong khi xử lý các công việc song song hoặc chuyên sâu.
+</Callout>
+
+Khi một tác vụ quá rộng đối với một luồng suy luận đơn lẻ, hoặc khi các phần của tác vụ có thể thực hiện song song, Lead Agent sẽ ủy thác công việc cho các **subagent**. Một subagent là một lần gọi agent độc lập: nó nhận một tác vụ cụ thể, thực thi và trả kết quả về cho Lead Agent dưới dạng kết quả của một công cụ (tool result).
+
+## Cách đọc tài liệu hướng dẫn này
+
+Tài liệu được sắp xếp từ khái niệm đến cách sử dụng, cấu hình và chẩn đoán sự cố. Các nhóm người đọc khác nhau sẽ cần các phần khác nhau:
+
+| Nhóm người đọc                  | Bắt đầu với                                                                                                                                                                                                                                   |
+| ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Người dùng chat                 | Trang này, [Bắt đầu nhanh](/docs/harness/subagents/quick-start), [Danh mục Subagent](/docs/harness/subagents/catalog)                                                                                                                         |
+| Người viết prompt và điều phối  | [Ủy thác công việc](/docs/harness/subagents/delegation), [Kết quả và Nghiệm thu](/docs/harness/subagents/results)                                                                                                                             |
+| Người vận hành và quản trị viên | [Giới hạn, Ngân sách và Năng lực](/docs/harness/subagents/limits), [Sandbox và Cô lập](/docs/harness/subagents/sandbox), [Khả năng quan sát](/docs/harness/subagents/observability), [Xử lý sự cố](/docs/harness/subagents/troubleshooting) |
+| Nhà phát triển tích hợp         | [Nhà phát triển và Tích hợp](/docs/harness/subagents/developers), [Tài liệu tham khảo](/docs/harness/subagents/reference)                                                                                                                     |
+
+## Vấn đề mà subagent giải quyết
+
+1. **Cô lập ngữ cảnh (Context isolation)**: một subagent chỉ nhìn thấy thông tin cần thiết cho phần việc của nó, không thấy cuộc hội thoại cha. Ngữ cảnh làm việc của mỗi agent luôn tập trung và dễ kiểm soát.
+2. **Xử lý song song (Parallelism)**: nhiều subagent có thể chạy đồng thời, giúp các phần độc lập của một tác vụ (ví dụ: nghiên cứu nhiều chủ đề) tiến triển cùng lúc.
+
+Việc cô lập cũng đồng nghĩa với việc subagent không ghi nhớ bất cứ điều gì thay cho Lead Agent. Nó chỉ để lại đúng ba thứ: báo cáo cuối cùng trả về, các tệp nó ghi vào workspace dùng chung, và bằng chứng thực thi do runtime ghi lại.
+
+## Luồng ủy thác
+
+Lead Agent ủy thác thông qua công cụ tích hợp sẵn `task`:
+
+```
+task(
+  description="research competitors",
+  prompt="Research the top 5 competitors of Acme Corp and summarize their B2B SaaS pricing",
+  subagent_type="general-purpose"
+)
+```
+
+Sau đó runtime thực hiện:
+
+1. **Xác thực yêu cầu ủy thác.** `subagent_type` phải nằm trong danh mục hiển thị với bên gọi, `context_mode` phải là `isolated` hoặc `snapshot`, và loại `bash` yêu cầu thêm một sandbox cho phép thực thi lệnh. Lệnh gọi không hợp lệ sẽ trả về kết quả công cụ thất bại mà không khởi chạy subagent.
+2. **Lắp ráp subagent.** Runtime đọc định nghĩa từ danh mục và áp dụng các phần ghi đè trong `config.yaml`, lọc công cụ theo danh sách cho phép và từ chối, tải chỉ mục skill theo phạm vi người dùng, rồi dựng system prompt gồm: role prompt, report contract, ghi chú acceptance-criteria, chỉ mục skill và danh mục công cụ MCP trì hoãn (deferred MCP tool catalog).
+3. **Chạy subagent.** Subagent chạy trên một event loop bền vững chuyên biệt, bị giới hạn bởi năng lực toàn tiến trình, `max_turns`, `timeout_seconds`, và một chuỗi middleware bảo vệ tương tự Lead Agent.
+4. **Trả về kết quả.** Đầu ra cuối cùng trở thành một `ToolMessage` cho Lead Agent. Trạng thái có cấu trúc nằm trong metadata của message; phần nội dung văn bản chỉ dùng để hiển thị.
+
+Cách thẻ tác vụ (task card), luồng sự kiện và sổ cái (ledger) thể hiện quy trình này được trình bày trong [Khả năng quan sát](/docs/harness/subagents/observability).
+
+## Những gì subagent kế thừa và không kế thừa
+
+| Kế thừa                                                                                                                     | Không kế thừa                                                                                                               |
+| --------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| Cùng sandbox của thread, nhưng có shell session và execution lease riêng                                                    | Lịch sử hội thoại cha. Mặc định cô lập; `context_mode="snapshot"` truyền vào một snapshot tường minh                       |
+| Danh tính người dùng và danh mục skill theo phạm vi người dùng                                                              | Bộ nhớ người dùng (user memory) và ngữ cảnh động của Lead Agent. Subagent chỉ nhận một lời nhắc `current_date` duy nhất     |
+| Model. Mặc định là `inherit`, có thể ghi đè theo từng agent                                                                 | Checkpointer của lượt chạy cha. Các subgraph được biên dịch với `checkpointer=False`: chạy một lần, không thể tiếp tục lại  |
+| Cấu hình bảo vệ: `summarization`, `loop_detection`. Ngân sách token lấy từ `subagents.token_budget`                         | Các callback của cha gắn với event loop cha. Mức sử dụng token và sự kiện kiểm toán đi về cha thông qua proxy               |
+| Trace id của request và `channel_user_id` của IM                                                                            | Công cụ `task` (không ủy thác tiếp) và mặc định là `ask_clarification` và `present_files` (không hỏi ngược lại người dùng)  |
+| Khám phá các tệp tải lên lịch sử (đối với ủy thác `task` thông thường)                                                      | Các middleware chỉ dành cho Lead: memory, todo, tạo tiêu đề, làm rõ (clarification), giới hạn ủy thác (delegation limits)   |
+
+Chi tiết xem tại [Sandbox và Cô lập](/docs/harness/subagents/sandbox).
+
+## Khi nào Lead Agent ủy thác
+
+Prompt của Lead Agent coi việc ủy thác là **tùy chọn** và mặc định thực thi trực tiếp. Trước mỗi lệnh gọi `task`, nó thực hiện một bước kiểm tra ủy thác: nó chỉ ủy thác khi lợi ích thực sự từ độ trễ chạy song song, năng lực chuyên môn hoặc cô lập ngữ cảnh vượt trội rõ rệt so với chi phí khởi tạo, việc khám phá lại repository trùng lặp, chi phí tổng hợp, rủi ro xung đột trạng thái và rủi ro tác dụng phụ. Khi không chắc chắn, nó sẽ thực thi trực tiếp.
+
+Prompt cũng mang hai giới hạn cứng: tối đa 3 lệnh gọi `task` mỗi phản hồi và mặc định tối đa 6 lệnh mỗi lượt chạy. Các lệnh gọi vượt quá sẽ bị middleware loại bỏ và công việc của chúng bị mất. Cách cấu hình các con số này và cách chúng tương tác với năng lực tiến trình được trình bày trong [Giới hạn, Ngân sách và Năng lực](/docs/harness/subagents/limits).
+
+## Ba chế độ ủy thác
+
+| Chế độ            | Công cụ            | Đặc điểm                                                                                                                                                                            |
+| ----------------- | ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Ủy thác thông thường | `task`             | Lead Agent chờ kết quả và kết quả đi thẳng vào cuộc hội thoại. Bị giới hạn bởi mức đồng thời mỗi phản hồi và tổng số mỗi lượt chạy                                                 |
+| Lô bền vững       | `batch_task`       | Dành cho hàng trăm hoặc hàng nghìn mục độc lập. Trả về batch id ngay lập tức, tồn tại qua các lần khởi động lại Gateway và không tiêu tốn tổng số `task` thông thường mỗi lượt chạy. Yêu cầu cơ sở dữ liệu SQL và bật `subagent_batches` |
+| ACP agent bên ngoài | `invoke_acp_agent` | Gọi một agent bên ngoài chạy dưới dạng tiến trình con qua Agent Client Protocol, chẳng hạn như các ACP adapter cho Claude Code hoặc Codex                                          |
+
+## Thuật ngữ
+
+- **Lead Agent**: agent chính trong một thread, chịu trách nhiệm suy luận, gọi công cụ và ủy thác.
+- **Subagent**: worker được ủy thác. Giao diện Cài đặt (Settings UI) cũng gọi chúng là "Subagents".
+- **Ủy thác (Delegation)**: một lệnh gọi `task` và kết quả của nó. **Sổ cái ủy thác (delegation ledger)** là bản ghi do hệ thống duy trì về các lần ủy thác, lưu trong trạng thái thread và được giữ nguyên qua quá trình tóm tắt (summarization).
+- **Biên nhận (Receipt)**: bản ghi thực thi mà runtime tạo ra cho mỗi lệnh gọi công cụ, đánh số dạng `[r3 write_file]`. Subagent trích dẫn nó trong báo cáo để chứng minh một hành động thực sự đã diễn ra.
+- **Tiêu chí nghiệm thu (Acceptance criteria)**: các điều kiện có thể kiểm chứng được gắn tại thời điểm ủy thác, chẳng hạn như "tệp này tồn tại và không rỗng". Agent cha kiểm tra chúng bằng mã nguồn với chi phí model bằng 0.
+- **stop_reason**: dấu hiệu được đặt khi một subagent chạm trần ngân sách token, ngân sách lượt chạy hoặc phát hiện vòng lặp. Một lượt chạy bị chạm trần vẫn có thể có trạng thái `completed`.
+- **Ngữ cảnh bền vững (Durable context)**: văn bản tóm tắt, sổ cái ủy thác và ngữ cảnh skill được lưu trữ tường minh trong trạng thái thread và được chèn lại trước mỗi lần gọi model.
+
+<Cards num={2}>
+  <Cards.Card title="Bắt đầu nhanh" href="/docs/harness/subagents/quick-start" />
+  <Cards.Card title="Ủy thác công việc" href="/docs/harness/subagents/delegation" />
+</Cards>

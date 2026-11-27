@@ -1,0 +1,222 @@
+---
+title: Sandbox
+description: Sandbox cung cấp cho Lead Agent một môi trường được kiểm soát nơi nó có thể đọc tệp, ghi kết quả đầu ra, chạy lệnh shell và tạo các artifact. Không có sandbox, agent chỉ có thể tạo văn bản. Có sandbox, nó có thể viết và thực thi mã, xử lý tệp dữ liệu, tạo biểu đồ và xây dựng sản phẩm bàn giao.
+---
+
+import { Callout, Tabs } from "nextra/components";
+
+# Sandbox
+
+<Callout type="info" emoji="📦">
+  Sandbox là workspace cô lập nơi agent thực hiện các công việc liên quan đến
+  tệp tin và dòng lệnh. Đây là yếu tố giúp DeerFlow có khả năng hành động thực
+  sự, không chỉ trò chuyện.
+</Callout>
+
+Sandbox cung cấp cho Lead Agent một môi trường được kiểm soát nơi nó có thể đọc tệp, ghi kết quả đầu ra, chạy lệnh shell và tạo các artifact. Không có sandbox, agent chỉ có thể tạo văn bản. Có sandbox, nó có thể viết và thực thi mã, xử lý tệp dữ liệu, tạo biểu đồ và xây dựng sản phẩm bàn giao.
+
+## Các chế độ Sandbox
+
+DeerFlow hỗ trợ bốn chế độ sandbox. Chọn chế độ phù hợp với bản triển khai của bạn:
+
+### LocalSandbox (mặc định)
+
+Provider cục bộ phục vụ các thao tác tệp trong workspace thông qua các công cụ chuyên dụng.
+
+```yaml
+sandbox:
+  use: deerflow.sandbox.local:LocalSandboxProvider
+```
+
+### AIO Sandbox dựa trên container
+
+Các lệnh chạy trong một container cô lập (Docker trên Linux/Windows, hoặc Apple Container trên macOS). Mỗi phiên sandbox nhận được một môi trường container mới.
+
+- **Phù hợp nhất cho**: môi trường đa người dùng, triển khai production hoặc bất kỳ trường hợp nào bạn muốn cô lập thực thi.
+
+```yaml
+sandbox:
+  use: deerflow.community.aio_sandbox:AioSandboxProvider
+
+  # Optional: container image (default shown below)
+  image: enterprise-public-cn-beijing.cr.volces.com/vefaas-public/all-in-one-sandbox:latest
+
+  # Optional: max concurrent containers (default: 3, LRU eviction when exceeded)
+  replicas: 3
+
+  # Optional: container name prefix (default: deer-flow-sandbox)
+  container_prefix: deer-flow-sandbox
+
+  # Optional: idle timeout in seconds (default: 600)
+  idle_timeout: 600
+
+  # Optional: custom mounts
+  mounts:
+    - host_path: /path/on/host
+      container_path: /home/user/shared
+      read_only: false
+
+  # Optional: environment variables injected into the container
+  environment:
+    API_KEY: $MY_API_KEY
+```
+
+Cài đặt: `agent-sandbox` đã là một dependency cốt lõi của `deerflow-harness`, nên không cần bước cài đặt bổ sung nào.
+
+### E2B Cloud Sandbox
+
+Các lệnh chạy trong một micro-VM đám mây của [E2B](https://e2b.dev). Mỗi thread được gắn với sandbox riêng thông qua metadata, vì vậy cùng một thread DeerFlow luôn kết nối lại đúng sandbox e2b đó ngay cả khi khởi động lại gateway hay chuyển đổi giữa các tiến trình. VM đám mây được e2b tự động thu hồi khi hết thời gian chờ nhàn rỗi đã cấu hình.
+
+- **Phù hợp nhất cho**: triển khai hosted/serverless, các nhóm không muốn tự vận hành Docker hoặc Kubernetes, các workload cần sẵn một Jupyter kernel thực thụ.
+- **Đánh đổi**: yêu cầu kết nối mạng tới control plane của e2b và một API key. Các điểm gắn (mounts) là **tải lên một lần** lúc khởi động sandbox (không thể bind-mount từ host vì sandbox nằm trên đám mây).
+
+```yaml
+sandbox:
+  use: deerflow.community.e2b_sandbox:E2BSandboxProvider
+
+  # Required: e2b API key. Falls back to the E2B_API_KEY environment variable.
+  api_key: $E2B_API_KEY
+
+  # Optional: e2b sandbox template id (default: code-interpreter-v1)
+  template: code-interpreter-v1
+
+  # Optional: self-hosted e2b deployment domain
+  # domain: e2b.dev
+
+  # Optional: directory inside the sandbox that backs /mnt/user-data
+  # (default: /home/user)
+  home_dir: /home/user
+
+  # Optional: server-enforced idle timeout in seconds (default: 600, max 86400).
+  # The provider refreshes this on every release so warm sandboxes stay alive.
+  idle_timeout: 600
+
+  # Optional: max concurrent sandboxes per gateway process (default: 3).
+  # When exceeded, the least-recently-used warm sandbox is killed.
+  replicas: 3
+
+  # Optional: one-shot upload of host files into the sandbox at start.
+  # Read-only mounts are chmod'd to read-only after upload.
+  mounts:
+    - host_path: /path/on/host
+      container_path: /home/user/shared
+      read_only: false
+
+  # Optional: environment variables forwarded to the sandbox on create.
+  # Values starting with "$" are resolved from the host environment.
+  environment:
+    OPENAI_API_KEY: $OPENAI_API_KEY
+```
+
+Cài đặt: `e2b-code-interpreter` đã là một dependency cốt lõi của `deerflow-harness`, nên không cần bước cài đặt bổ sung nào — chỉ cần cung cấp API key và chuyển provider trong `config.yaml`.
+
+Lấy API key tại [e2b.dev/dashboard](https://e2b.dev/dashboard) và đặt `sandbox.api_key` trực tiếp trong `config.yaml` hoặc xuất biến `E2B_API_KEY` trong tệp `.env`.
+
+<Callout type="info">
+  Vì e2b là một sandbox từ xa, tiền tố ảo `/mnt/user-data` của DeerFlow được
+  ánh xạ lại vào `home_dir` (mặc định `/home/user`) bên trong VM đám mây. Các
+  công cụ đọc hoặc ghi dưới `/mnt/user-data/...` vẫn tiếp tục hoạt động minh
+  bạch.
+</Callout>
+
+### Sandbox do Provisioner quản lý (Kubernetes)
+
+Mỗi sandbox nhận được một Pod chuyên biệt trong cụm Kubernetes, được quản lý bởi dịch vụ provisioner. Chế độ này mang lại khả năng cô lập mạnh mẽ nhất và được khuyến nghị cho môi trường production có nhiều người dùng đồng thời.
+
+```yaml
+sandbox:
+  use: deerflow.community.aio_sandbox:AioSandboxProvider
+  provisioner_url: http://provisioner:8002
+```
+
+Dịch vụ provisioner nằm trong `docker/docker-compose-dev.yaml` và quản lý vòng đời Pod cùng Service cho từng sandbox ID.
+
+## Ánh xạ đường dẫn
+
+Sandbox sử dụng ánh xạ đường dẫn để bắc cầu giữa hệ thống tệp của host và hệ thống tệp ảo của container. Hai ánh xạ chính luôn được cấu hình:
+
+| Đường dẫn trên host                         | Đường dẫn trong container                    | Quyền truy cập |
+| ------------------------------------------- | -------------------------------------------- | -------------- |
+| `skills/` (từ `skills.path`)                | `/mnt/skills` (từ `skills.container_path`)   | Chỉ đọc        |
+| `.deer-flow/threads/{thread_id}/user-data/` | `/mnt/user-data/`                            | Đọc-ghi        |
+
+Thư mục skills luôn được gắn ở chế độ chỉ đọc. Các thread ghi dữ liệu làm việc của chúng (tệp tải lên, kết quả đầu ra, tệp trung gian) vào `/mnt/user-data/`.
+
+### Mount tùy chỉnh
+
+Bạn có thể thêm các mount bổ sung cho local sandbox bằng cấu hình `mounts:`:
+
+```yaml
+sandbox:
+  use: deerflow.sandbox.local:LocalSandboxProvider
+  mounts:
+    - host_path: /home/user/my-project
+      container_path: /mnt/my-project
+      read_only: true
+```
+
+<Callout type="warning">
+  Các giá trị `container_path` của mount tùy chỉnh không được xung đột với các
+  tiền tố dành riêng: `/mnt/skills`, `/mnt/acp-workspace`, hoặc
+  `/mnt/user-data`.
+</Callout>
+
+Khi `LocalSandboxProvider` chạy dưới Docker production (`make up`), provider chạy bên trong container `deer-flow-gateway`. Ở chế độ đó, `host_path` được phân giải từ hệ thống tệp của container gateway, không trực tiếp từ Docker host của bạn. Hãy bind thư mục host vào dịch vụ gateway trước, sau đó dùng đường dẫn trong container ở `config.yaml`:
+
+```yaml
+# docker/docker-compose.yaml or an override file
+services:
+  gateway:
+    volumes:
+      - ${DEER_FLOW_REPO_ROOT}/.deer-flow/knowledge:/app/.deer-flow/knowledge:ro
+```
+
+```yaml
+sandbox:
+  use: deerflow.sandbox.local:LocalSandboxProvider
+  mounts:
+    - host_path: /app/.deer-flow/knowledge
+      container_path: /mnt/knowledge
+      read_only: true
+```
+
+Nếu `host_path` đã cấu hình không hiển thị với tiến trình gateway, DeerFlow sẽ ghi lỗi vào log và bỏ qua mount đó.
+
+## Cắt ngắn đầu ra (Output truncation)
+
+Các công cụ sandbox giới hạn kích thước đầu ra để giữ ngữ cảnh của agent trong tầm kiểm soát. Các giới hạn này có thể cấu hình được:
+
+```yaml
+sandbox:
+  use: deerflow.sandbox.local:LocalSandboxProvider
+
+  # bash uses middle-truncation (head + tail)
+  bash_output_max_chars: 20000
+
+  # read_file uses head-truncation
+  read_file_output_max_chars: 50000
+
+  # ls uses head-truncation
+  ls_output_max_chars: 20000
+```
+
+Đặt thành `0` để tắt tính năng cắt ngắn.
+
+## Bảo mật
+
+### LocalSandbox
+
+Dùng provider cục bộ cho các thao tác tệp trong workspace. Lệnh bash yêu cầu một provider cô lập.
+
+### Container sandbox
+
+Các sandbox dựa trên container cung cấp khả năng cô lập hệ thống tệp và tiến trình. Agent không thể nhìn thấy hoặc sửa đổi hệ thống tệp của host ngoại trừ qua các mount tường minh. Chế độ do provisioner quản lý bổ sung thêm một lớp nữa: mỗi thread có Pod cô lập riêng.
+
+### Middleware kiểm toán
+
+`SandboxAuditMiddleware` chạy trên mọi lượt agent và ghi lại tất cả các thao tác sandbox. Điều này cung cấp dấu vết kiểm toán về những tệp nào đã được truy cập và những lệnh nào đã được chạy trong một phiên.
+
+<Cards num={2}>
+  <Cards.Card title="Công cụ (Tools)" href="/docs/harness/tools" />
+  <Cards.Card title="Subagents" href="/docs/harness/subagents" />
+</Cards>

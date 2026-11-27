@@ -1,0 +1,127 @@
+---
+title: Extension
+description: Một extension là gói Python được phát hành riêng lẻ, tích hợp vào DeerFlow Gateway thông qua một hàm install(). Chương này trình bày những gì extension có thể đóng góp, khi nào nên dùng extension thay cho tool, MCP server hoặc skill, cách chúng được nạp và cách đọc tài liệu hướng dẫn này.
+asIndexPage: true
+---
+
+import { Callout } from "nextra/components";
+
+# Extension
+
+<Callout type="info" emoji="🧩">
+  Extension là một gói Python thông thường mà DeerFlow import khi khởi động
+  Gateway. Nó chỉ phụ thuộc vào contract công khai `deerflow-extension-api`, do
+  đó có thể được build, kiểm thử và phát hành mà không cần import chính DeerFlow.
+</Callout>
+
+Tool, MCP server và skill bổ sung các khả năng để mô hình gọi. Extension bổ sung hành vi cho **host**: chúng quan sát mọi lệnh gọi mô hình và tool, phản ứng khi một run bắt đầu hoặc dừng, chạy các dịch vụ nền cạnh Gateway và phục vụ các HTTP route riêng. Extension là cách được hỗ trợ chính thức để đóng gói loại tích hợp đó, chẳng hạn như audit logging, hạch toán chi phí hoặc bảng điều khiển quản trị, mà không cần fork DeerFlow.
+
+## Cách đọc tài liệu này
+
+| Đối tượng độc giả        | Bắt đầu với                                                                                          |
+| ------------------------ | ---------------------------------------------------------------------------------------------------- |
+| Tác giả extension        | Trang này, [Bắt đầu nhanh](/docs/harness/extensions/quick-start), [Mô hình Runtime](/docs/harness/extensions/runtime), sau đó là chương cho từng loại đóng góp bên dưới |
+| Người vận hành           | [Vận hành Extension](/docs/harness/extensions/operations), [Xử lý sự cố](/docs/harness/extensions/troubleshooting), [Mô hình tin cậy](#mô-hình-tin-cậy) |
+| Tra cứu tên định danh    | [Tham chiếu](/docs/harness/extensions/reference)                                                     |
+| Người đóng góp DeerFlow  | `backend/packages/harness/deerflow/extensions/AGENTS.md`, nơi ghi lại các quyết định thiết kế phía host |
+
+## Có nên dùng extension không?
+
+Hãy chọn cơ chế nhẹ nhất đủ đáp ứng công việc. Mỗi hàng đều thực thi mã được người vận hành tin cậy, nhưng các hàng bên dưới đi sâu hơn vào runtime.
+
+| Bạn muốn                                                              | Sử dụng                                                                          |
+| --------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| Cung cấp cho mô hình một khả năng mới có thể gọi được                 | [Custom tool](/docs/harness/tools) (`tools:` trong `config.yaml`) hoặc [MCP server](/docs/harness/mcp) |
+| Dạy cho mô hình một quy trình làm việc hoặc quy trình nghiệp vụ       | [Skill](/docs/harness/skills)                                                    |
+| Thêm một lớp `AgentMiddleware` vào mọi agent, cấu hình trực tiếp tại chỗ | `extensions.middlewares` trong `config.yaml`. Xem [Tùy biến](/docs/harness/customization) |
+| Đóng gói một package có phiên bản để quan sát các run, giữ trạng thái, chạy dịch vụ hoặc phục vụ route | **Một extension** (tài liệu này)                         |
+
+Hai con đường middleware rất dễ nhầm lẫn. `extensions.middlewares` chèn một lớp vào một vị trí cố định và không áp đặt contract nào. Một extension middleware khai báo [vị trí đặt (placement)](/docs/harness/extensions/middleware#placements) theo ngữ nghĩa, chạy bên trong wrapper cô lập lỗi và được đóng gói cùng với các loại đóng góp khác bên dưới.
+
+## Extension có thể đóng góp những gì
+
+`install(registry, config)` nhận một registry chỉ-ghi (write-only). Mỗi phương thức của registry đăng ký một loại đóng góp:
+
+| Phương thức registry                    | Đóng góp                                                                                           |
+| --------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| `registry.middlewares(contributor)`     | Các thực thể `AgentMiddleware` được chèn vào chuỗi của Lead Agent và subagent tại một placement ngữ nghĩa. Xem [Đóng góp Middleware](/docs/harness/extensions/middleware) |
+| `registry.task_lifecycle(contributor)`  | `on_task_start` / `on_task_stop` cho mọi lead run và mọi subagent được ủy quyền. Xem [Vòng đời và Observer](/docs/harness/extensions/observers) |
+| `registry.system_model_observer(obs)`   | Ảnh chụp mỗi lệnh gọi mô hình mà DeerFlow tự thực hiện: đánh giá mục tiêu, trích xuất bộ nhớ, tạo tiêu đề, tóm tắt. Xem [Vòng đời và Observer](/docs/harness/extensions/observers) |
+| `registry.agent_assembly_observer(obs)` | Bản mô tả của mọi agent được lắp ráp: mô hình, mã băm prompt, tool, stack middleware, skill và fingerprint. Xem [Vòng đời và Observer](/docs/harness/extensions/observers) |
+| `registry.context_compaction_observer(obs)` | Một `CompactionEvent` mỗi khi quá trình tóm tắt loại bỏ các tin nhắn khỏi ngữ cảnh. Xem [Vòng đời và Observer](/docs/harness/extensions/observers) |
+| `registry.service(service)`             | Một đối tượng được khởi chạy sau khi tầng lưu trữ bền vững của Gateway sẵn sàng và dừng khi tắt máy. Có thể đọc các run qua trình đọc [Bằng chứng Run](/docs/harness/extensions/run-evidence). Xem [Dịch vụ và Route](/docs/harness/extensions/services-and-routes) |
+| `registry.routers(routers)`             | Các FastAPI router được mount sau mọi route của host, phía sau lớp xác thực của Gateway. Xem [Dịch vụ và Route](/docs/harness/extensions/services-and-routes) |
+| `registry.plugin(contribution)`         | Thử nghiệm. Module trình duyệt, backend action có xác thực và model tool. Trả về `False` trên host không hỗ trợ plugin. Xem [Plugin Full-Stack](/docs/harness/extensions/plugins) |
+
+Một extension có thể đăng ký bất kỳ tổ hợp nào. [Ví dụ đi kèm](https://github.com/bytedance/deer-flow/tree/main/examples/deerflow-extension-example) đăng ký một middleware, một task-lifecycle contributor, một system-model observer, một service và một router.
+
+## Cài đặt và nạp
+
+Người vận hành cài đặt extension bằng trình quản lý extension, công cụ này thêm gói vào nhóm phụ thuộc `extensions` của backend, cập nhật `uv.lock` và ghi một bản ghi dưới danh sách `plugins:` ở cấp cao nhất trong `config.yaml`:
+
+```yaml
+plugins:
+  - name: hello
+    package: deerflow-extension-hello
+    use: deerflow_extension_hello:install
+    enabled: true
+    required: false
+    config: {}
+```
+
+| Trường     | Ý nghĩa                                                                                                     |
+| ---------- | ----------------------------------------------------------------------------------------------------------- |
+| `use`      | Entry point dưới dạng `module.path:install`                                                                 |
+| `enabled`  | `false` bỏ qua extension mà không import nó                                                                 |
+| `required` | `false` (mặc định): lỗi nạp được ghi log và Gateway khởi động không có extension. `true`: Gateway từ chối khởi động |
+| `config`   | Cấu hình riêng được truyền nguyên trạng vào `install()` làm đối số thứ hai (bản sao nông - shallow copy)    |
+
+Việc nạp diễn ra đúng một lần, trong lúc Gateway xây dựng ứng dụng. Gateway phân giải từng mục được bật theo thứ tự danh sách, kiểm tra phiên bản API và gọi `install()`. Nếu `install()` ném ngoại lệ, các mục mà nó đã đăng ký sẽ được rollback và extension tiếp theo được nạp bình thường. Gateway ghi log `Extensions loaded: N/M (...)` khi hoàn tất.
+
+Vì việc nạp chỉ diễn ra lúc khởi động, **mọi thay đổi đều cần khởi động lại Gateway**: cài đặt, nâng cấp, bật, tắt, gỡ bỏ hoặc sửa tay `plugins:`. `plugins:` chỉ nằm trong `config.yaml`, không bao giờ nằm trong `extensions_config.json`, vì tệp sau có thể bị ghi thông qua các API của Gateway và việc import một gói đồng nghĩa với thực thi mã.
+
+## Mô hình lỗi
+
+Extension mang tính quan sát, nên một extension bị lỗi sẽ suy giảm thành một dòng log thay vì làm hỏng run:
+
+- Một đóng góp ném ngoại lệ sẽ bị bỏ qua, và Gateway ghi một lỗi gắn với entry point của nó (`Extension <use>: ...`).
+- Middleware đóng góp chạy bên trong wrapper cô lập, không bao giờ lặp lại lệnh gọi mô hình hay tác dụng phụ của tool. Xem [Cô lập lỗi](/docs/harness/extensions/middleware#failure-isolation).
+- Các thông báo vòng đời tác vụ dùng chung một ngân sách thời gian giới hạn, và các observer được thông báo lần lượt: một observer bị lỗi không làm bỏ qua các observer phía sau nó.
+
+Ngoại lệ duy nhất là `required: true`, biến mọi lỗi nạp thành hủy bỏ khởi động. Chỉ dùng nó khi triển khai sẽ sai lệch nếu thiếu extension, vì việc khôi phục cần quyền truy cập shell vào tệp cấu hình.
+
+## Mô hình tin cậy
+
+<Callout type="warning">
+  Extension không được sandbox. Các build hook của nó chạy trong quá trình cài
+  đặt và mã của nó chạy bên trong tiến trình Gateway với đặc quyền của Gateway,
+  bao gồm quyền truy cập cơ sở dữ liệu thông qua session factory được trao cho
+  các dịch vụ. Chỉ cài đặt từ các nguồn bạn đã xem xét và tin cậy.
+</Callout>
+
+Trình quản lý extension hỏi xác nhận trước khi cài đặt, từ chối các URL nguồn có nhúng thông tin xác thực và chỉ chấp nhận yêu cầu gói (package requirement), nguồn HTTPS (bao gồm Git công khai qua HTTPS) và thư mục cục bộ (được sao chép dưới dạng snapshot). URL Git SSH và file wheel cục bộ bị từ chối. Các kiểm tra này nhằm ngăn tai nạn đóng gói, không phải để phát hiện mã độc.
+
+## Quản lý phiên bản
+
+Gói contract được đánh phiên bản riêng với DeerFlow, và host công bố phiên bản của nó qua `deerflow_extension_api.API_VERSION`. Tài liệu này bao phủ `deerflow-extension-api` **0.2.4**.
+
+- Trước 1.0, bản phát hành minor có thể gây phá vỡ tương thích cho extension và bản patch chỉ bổ sung. Từ 1.0 trở đi, thay đổi phá vỡ tương thích sẽ tăng số major.
+- Mọi phương thức Protocol đều có cài đặt mặc định và mọi trường dataclass tùy chọn đều có giá trị mặc định, nên các bản phát hành bổ sung không làm hỏng những extension đã phát hành trước đó.
+- Trang trí `install` bằng `@extension(api="0.2.0")` để khai báo phiên bản bạn đã viết theo. Gateway từ chối extension kèm thông báo hướng dẫn cụ thể, trừ khi host có cùng `0.minor` và patch tối thiểu bằng mức đã khai báo. Hãy khai báo phiên bản thấp nhất mà tính năng của bạn sử dụng.
+
+Đồng thời khai báo dải phiên bản tương ứng trong metadata của gói, ví dụ `deerflow-extension-api>=0.2,<0.3`.
+
+## Thuật ngữ
+
+- **Host**: tiến trình DeerFlow Gateway thực hiện nạp extension.
+- **Contribution (Đóng góp)**: một đối tượng được đăng ký qua registry: contributor, observer, service, router hoặc plugin.
+- **Contributor**: một đối tượng mà host gọi lại để lấy các đóng góp, chẳng hạn `MiddlewareContributor` trả về middleware cho mỗi agent mà nó xây dựng.
+- **Scope (Phạm vi)**: vòng đời mà một phần trạng thái thuộc về. **App scope** tồn tại suốt vòng đời Gateway; **task scope** tồn tại cho một lead run hoặc một lần thực thi subagent.
+- **`ExtensionData`**: kho lưu trữ định kiểu gắn với một phạm vi, đánh khóa theo kiểu Python để hai extension không thể xung đột.
+- **Diagnostic (Chẩn đoán)**: một sự cố lúc nạp hoặc lúc chạy được quy cho một extension và ghi vào log của Gateway.
+
+<Cards num={3}>
+  <Cards.Card title="Bắt đầu nhanh" href="/docs/harness/extensions/quick-start" />
+  <Cards.Card title="Mô hình Runtime" href="/docs/harness/extensions/runtime" />
+  <Cards.Card title="Vận hành Extension" href="/docs/harness/extensions/operations" />
+</Cards>

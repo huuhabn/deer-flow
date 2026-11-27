@@ -1,0 +1,461 @@
+---
+title: Công cụ (Tools)
+description: "Lead Agent là một agent gọi công cụ. Công cụ là cách nó tương tác với thế giới: tìm kiếm web, đọc và ghi tệp, chạy lệnh, ủy quyền tác vụ và trình bày kết quả cho người dùng."
+---
+
+import { Callout, Tabs } from "nextra/components";
+
+# Công cụ (Tools)
+
+<Callout type="info" emoji="🔧">
+  Công cụ là các hành động mà Lead Agent có thể thực hiện. DeerFlow cung cấp
+  các công cụ tích hợp sẵn, tích hợp cộng đồng, công cụ MCP và công cụ kỹ năng
+  — tất cả đều được điều khiển qua <code>config.yaml</code>.
+</Callout>
+
+Lead Agent là một agent gọi công cụ. Công cụ là cách nó tương tác với thế giới: tìm kiếm web, đọc và ghi tệp, chạy lệnh, ủy quyền tác vụ và trình bày kết quả cho người dùng.
+
+DeerFlow tổ chức công cụ thành bốn hạng mục:
+
+1. **Công cụ tích hợp sẵn (Built-in tools)** — các năng lực runtime cốt lõi luôn sẵn sàng cho agent
+2. **Công cụ cộng đồng (Community tools)** — tích hợp với các dịch vụ tìm kiếm, tải trang và hình ảnh bên ngoài
+3. **Công cụ MCP (MCP tools)** — công cụ được cung cấp bởi các máy chủ Model Context Protocol bên ngoài
+4. **Công cụ kỹ năng (Skill tools)** — công cụ đi kèm với các gói kỹ năng cụ thể
+
+## Công cụ tích hợp sẵn
+
+Các công cụ tích hợp sẵn là một phần của harness và không cần cấu hình để sử dụng.
+
+### task
+
+Ủy quyền một tác vụ con cho subagent. Lead Agent dùng công cụ này khi một tác vụ quá rộng đối với một luồng suy luận đơn lẻ hoặc khi làm việc song song mang lại lợi ích.
+
+```
+task(agent="general-purpose", task="...", context="...")
+```
+
+Xem trang [Subagents](/docs/harness/subagents) để biết cách cấu hình subagent.
+
+---
+
+### present_files
+
+Trình bày các tệp đầu ra cho người dùng dưới dạng artifact. Agent gọi công cụ này sau khi tạo xong một tệp (báo cáo, biểu đồ, mã nguồn, v.v.) để đưa nó lên cuộc hội thoại.
+
+Các tệp tại `/mnt/user-data/uploads/*` được sao chép vào `/mnt/user-data/outputs/*` trước khi được trình bày. Đường dẫn các artifact được theo dõi trong `ThreadState.artifacts`.
+
+---
+
+### view_image
+
+Đọc một tệp hình ảnh và chèn nội dung của nó vào ngữ cảnh của mô hình để phân tích trực quan. Chỉ khả dụng khi mô hình đang hoạt động có `supports_vision: true`.
+
+---
+
+### clarification
+
+Hỏi người dùng một câu hỏi làm rõ trước khi tiếp tục. Công cụ này được kích hoạt bởi `ClarificationMiddleware` khi mô hình quyết định chưa có đủ thông tin để hành động.
+
+---
+
+### setup_agent
+
+Cấu hình động phiên agent hiện tại. Được sử dụng trong luồng bootstrap khi thiết lập một custom agent mới.
+
+---
+
+### update_agent
+
+Lưu các cập nhật vào `SOUL.md` và `config.yaml` của custom agent hiện tại. Chỉ được gắn cho lead agent khi một custom agent đang hoạt động (`agent_name` được đặt trong ngữ cảnh runtime). Dùng công cụ này khi người dùng yêu cầu agent tinh chỉnh mô tả, tính cách, danh sách trắng kỹ năng, danh sách trắng nhóm công cụ hoặc mô hình mặc định của chính nó — công cụ ghi trực tiếp vào bố cục theo từng người dùng `{base_dir}/users/{user_id}/agents/{agent_name}/`, nên thay đổi được nhận diện tự động ở lượt người dùng tiếp theo. Chỉ những trường bạn truyền tường minh mới được cập nhật; bỏ qua trường để giữ nguyên giá trị hiện có. Truyền `skills=[]` để tắt mọi kỹ năng, hoặc bỏ qua `skills` để giữ danh sách trắng hiện tại.
+
+---
+
+### invoke_acp_agent
+
+Gọi một agent bên ngoài bằng [Agent Client Protocol (ACP)](https://agentclientprotocol.com/). Yêu cầu cấu hình `acp_agents:` trong `config.yaml`. Xem trang [Subagents](/docs/harness/subagents) để biết cấu hình ACP.
+
+---
+
+### tool_search
+
+Tìm kiếm công cụ theo tên hoặc mô tả và tải chúng vào ngữ cảnh của agent theo nhu cầu. Chỉ hoạt động khi `tool_search.enabled: true` trong `config.yaml`. Hữu ích khi MCP hoặc các bộ công cụ khác cung cấp nhiều công cụ và bạn muốn giảm mức sử dụng ngữ cảnh.
+
+## Công cụ tệp sandbox
+
+Các công cụ sau tương tác với hệ thống tệp của sandbox. Chúng yêu cầu một sandbox đã được cấu hình và đang hoạt động.
+
+| Công cụ       | Mô tả                                                  |
+| ------------- | ------------------------------------------------------ |
+| `ls`          | Liệt kê tệp trong một thư mục                          |
+| `read_file`   | Đọc nội dung tệp                                       |
+| `glob`        | Tìm tệp khớp với một mẫu (pattern)                     |
+| `grep`        | Tìm kiếm nội dung tệp                                  |
+| `write_file`  | Ghi nội dung vào tệp                                   |
+| `str_replace` | Thay thế một chuỗi trong tệp                           |
+| `bash`        | Thực thi lệnh shell trong một sandbox cô lập           |
+
+Chúng được cấu hình trong `config.yaml` dưới `tools:`:
+
+```yaml
+tools:
+  - name: ls
+    group: file:read
+    use: deerflow.sandbox.tools:ls_tool
+  - name: read_file
+    group: file:read
+    use: deerflow.sandbox.tools:read_file_tool
+  - name: glob
+    group: file:read
+    use: deerflow.sandbox.tools:glob_tool
+  - name: grep
+    group: file:read
+    use: deerflow.sandbox.tools:grep_tool
+  - name: write_file
+    group: file:write
+    use: deerflow.sandbox.tools:write_file_tool
+  - name: str_replace
+    group: file:write
+    use: deerflow.sandbox.tools:str_replace_tool
+  - name: bash
+    group: bash
+    use: deerflow.sandbox.tools:bash_tool # requires host bash or container sandbox
+```
+
+## Công cụ cộng đồng
+
+Các công cụ cộng đồng kết nối agent với các dịch vụ bên ngoài. Mỗi mục `tools:` trong `config.yaml` yêu cầu `name`, `group` và `use`. Trường `use` trỏ tới bản triển khai của công cụ.
+
+### Tìm kiếm web (Web search)
+
+<Tabs items={["DuckDuckGo (mặc định)", "Tavily", "Brave", "Serply", "Exa", "InfoQuest", "Firecrawl", "GroundRoute", "Sofya", "SpecStream", "You.com"]}>
+  <Tabs.Tab>
+```yaml
+tools:
+  - name: web_search
+    group: web
+    use: deerflow.community.ddg_search.tools:web_search_tool
+```
+Không cần API key. Cấu hình mặc định. Phù hợp cho phát triển và sử dụng thông thường.
+  </Tabs.Tab>
+  <Tabs.Tab>
+```yaml
+tools:
+  - name: web_search
+    group: web
+    use: deerflow.community.tavily.tools:web_search_tool
+    api_key: $TAVILY_API_KEY
+```
+Tìm kiếm chất lượng cao với kết quả có cấu trúc. Yêu cầu API key của [Tavily](https://tavily.com).
+
+Không cần dependency bổ sung.
+
+  </Tabs.Tab>
+  <Tabs.Tab>
+```yaml
+tools:
+  - name: web_search
+    group: web
+    use: deerflow.community.brave.tools:web_search_tool
+    api_key: $BRAVE_SEARCH_API_KEY
+```
+Kết quả từ chỉ mục độc lập của Brave thông qua [Brave Search API](https://brave.com/search/api/) chính thức. Yêu cầu API key. `max_results` bị giới hạn tối đa là 20.
+
+Không cần dependency bổ sung.
+
+  </Tabs.Tab>
+  <Tabs.Tab>
+```yaml
+tools:
+  - name: web_search
+    group: web
+    use: deerflow.community.serply.tools:web_search_tool
+    api_key: $SERPLY_API_KEY
+    # vertical: news   # or scholar; defaults to regular Google Search
+```
+Kết quả Google trực tiếp dưới dạng JSON. Yêu cầu API key của [Serply](https://serply.io). Đặt `vertical: news` hoặc `vertical: scholar` để tìm kiếm Google News hoặc Google Scholar bằng cùng một khóa; `gl` và `hl` thiết lập quốc gia và ngôn ngữ kết quả. Xem [tài liệu Serply](https://serply.io/docs) để biết chi tiết.
+
+Không cần dependency bổ sung.
+
+  </Tabs.Tab>
+  <Tabs.Tab>
+```yaml
+tools:
+  - name: web_search
+    group: web
+    use: deerflow.community.exa.tools:web_search_tool
+    api_key: $EXA_API_KEY
+```
+Tìm kiếm ngữ nghĩa với truy xuất nơ-ron. Yêu cầu API key của [Exa](https://exa.ai). Đặt `base_url` (hoặc `EXA_BASE_URL`) để sử dụng endpoint tương thích Exa.
+
+Không cần dependency bổ sung.
+
+  </Tabs.Tab>
+  <Tabs.Tab>
+```yaml
+tools:
+  - name: web_search
+    group: web
+    use: deerflow.community.infoquest.tools:web_search_tool
+    api_key: $INFOQUEST_API_KEY
+```
+Tích hợp tìm kiếm InfoQuest.
+  </Tabs.Tab>
+  <Tabs.Tab>
+```yaml
+tools:
+  - name: web_search
+    group: web
+    use: deerflow.community.firecrawl.tools:web_search_tool
+    api_key: $FIRECRAWL_API_KEY
+```
+Tìm kiếm và thu thập dữ liệu web vận hành bởi Firecrawl. Yêu cầu API key của [Firecrawl](https://firecrawl.dev).
+
+Không cần dependency bổ sung.
+
+  </Tabs.Tab>
+  <Tabs.Tab>
+```yaml
+tools:
+  - name: web_search
+    group: web
+    use: deerflow.community.groundroute.tools:web_search_tool
+    api_key: $GROUNDROUTE_API_KEY
+```
+GroundRoute là một tầng meta search: một API đứng trước sáu bộ máy (Serper, Brave, Exa, Tavily, Firecrawl, Perplexity). Điều hướng từng truy vấn đến bộ máy rẻ nhất đạt ngưỡng chất lượng và tự động chuyển dự phòng nếu một bộ máy gặp sự cố. Định giá theo mô hình chia sẻ lợi ích (gain-share), bạn giữ lại khoảng một nửa khoản tiết kiệm từ cache.
+
+Yêu cầu API key của [GroundRoute](https://groundroute.ai). Cũng hỗ trợ `web_fetch`.
+
+Cài đặt: `cd backend && uv add 'deerflow-harness[groundroute]'`
+
+  </Tabs.Tab>
+  <Tabs.Tab>
+```yaml
+tools:
+  - name: web_search
+    group: web
+    use: deerflow.community.sofya.tools:web_search_tool
+    api_key: $SOFYA_API_KEY
+```
+Kết quả bao gồm nội dung của từng trang, không chỉ một đoạn trích. Yêu cầu API key của [Sofya](https://sofya.co). `max_results` giới hạn tối đa 20, và nội dung mỗi kết quả giới hạn ở `contents_max_characters` (mặc định 2000, đặt 0 để bỏ giới hạn). Cũng hỗ trợ `web_fetch`.
+  </Tabs.Tab>
+  <Tabs.Tab>
+```yaml
+tools:
+  - name: web_search
+    group: web
+    use: deerflow.community.specstream.tools:web_search_tool
+    api_key: $SPECSTREAM_API_KEY
+```
+Kết quả mang theo một đoạn trích và URL nguồn, cùng câu trả lời trực tiếp khi các nguồn đồng thuận về một đáp án. Yêu cầu API key của [SpecStream](https://specstream.ai). Cũng hỗ trợ `web_fetch`.
+  </Tabs.Tab>
+  <Tabs.Tab>
+```yaml
+tools:
+  - name: web_search
+    group: web
+    use: deerflow.community.youcom.tools:web_search_tool
+    # api_key: $YDC_API_KEY # optional; omit to use the keyless free tier
+```
+Kết quả từ chỉ mục riêng của You.com, mỗi kết quả mang theo các đoạn trích trang được trích xuất thay vì một mô tả meta đơn lẻ. Khi không có khóa, nó dùng endpoint không cần khóa (gói miễn phí, hiện tại 100 lượt tìm kiếm/ngày); đặt `YDC_API_KEY` để chuyển sang Search API đầy đủ với hạn mức cao hơn. `max_results` giới hạn tối đa 100.
+
+API key tùy chọn từ [You.com](https://you.com/platform).
+
+Không cần dependency bổ sung.
+
+  </Tabs.Tab>
+</Tabs>
+
+### Tải trang web (trích xuất nội dung trang)
+
+<Tabs items={["Jina AI (mặc định)", "Browserless", "Exa", "InfoQuest", "Firecrawl", "GroundRoute", "Sofya", "SpecStream", "Unbrowse"]}>
+  <Tabs.Tab>
+```yaml
+tools:
+  - name: web_fetch
+    group: web
+    use: deerflow.community.jina_ai.tools:web_fetch_tool
+```
+Chuyển đổi các trang web sang Markdown sạch. Hoạt động không cần API key với giới hạn tốc độ giảm xuống; đặt `JINA_API_KEY` trong `.env` để có hạn mức cao hơn. Công cụ chỉ đọc biến đó, không đọc trường `api_key`.
+  </Tabs.Tab>
+  <Tabs.Tab>
+```yaml
+tools:
+  - name: web_fetch
+    group: web
+    use: deerflow.community.browserless.tools:web_fetch_tool
+    base_url: http://localhost:3032
+    # token: $BROWSERLESS_TOKEN # required for Browserless Cloud; omit for self-hosted (a $VAR that is unset fails startup)
+```
+Kết xuất các trang nặng JavaScript bằng Chrome headless, sau đó trích xuất Markdown dễ đọc.
+  </Tabs.Tab>
+  <Tabs.Tab>
+```yaml
+tools:
+  - name: web_fetch
+    group: web
+    use: deerflow.community.exa.tools:web_fetch_tool
+    api_key: $EXA_API_KEY
+```
+  </Tabs.Tab>
+  <Tabs.Tab>
+```yaml
+tools:
+  - name: web_fetch
+    group: web
+    use: deerflow.community.infoquest.tools:web_fetch_tool
+    api_key: $INFOQUEST_API_KEY
+```
+  </Tabs.Tab>
+  <Tabs.Tab>
+```yaml
+tools:
+  - name: web_fetch
+    group: web
+    use: deerflow.community.firecrawl.tools:web_fetch_tool
+    api_key: $FIRECRAWL_API_KEY
+```
+  </Tabs.Tab>
+  <Tabs.Tab>
+```yaml
+tools:
+  - name: web_fetch
+    group: web
+    use: deerflow.community.groundroute.tools:web_fetch_tool
+    api_key: $GROUNDROUTE_API_KEY
+```
+  </Tabs.Tab>
+  <Tabs.Tab>
+```yaml
+tools:
+  - name: web_fetch
+    group: web
+    use: deerflow.community.sofya.tools:web_fetch_tool
+    api_key: $SOFYA_API_KEY
+```
+Trả về trang dưới dạng markdown. Yêu cầu API key của [Sofya](https://sofya.co).
+  </Tabs.Tab>
+  <Tabs.Tab>
+```yaml
+tools:
+  - name: web_fetch
+    group: web
+    use: deerflow.community.specstream.tools:web_fetch_tool
+    api_key: $SPECSTREAM_API_KEY
+```
+Trả về trang dưới dạng markdown, bao gồm cả tệp PDF, Word và Excel. Yêu cầu API key của [SpecStream](https://specstream.ai).
+  </Tabs.Tab>
+  <Tabs.Tab>
+```yaml
+tools:
+  - name: web_fetch
+    group: web
+    use: deerflow.community.unbrowse.tools:web_fetch_tool
+    api_key: $UNBROWSE_API_KEY
+    # render: auto # auto | never (plain HTTP only) | always (cloud browser)
+```
+Trả về trang dưới dạng markdown, tải qua HTTP thuần khi đã đủ và kết xuất các trang nặng JavaScript trong trình duyệt đám mây. Yêu cầu API key của [Unbrowse](https://unbrowse.ai).
+  </Tabs.Tab>
+</Tabs>
+
+### Chụp ảnh web (ảnh chụp màn hình đã kết xuất)
+
+```yaml
+tools:
+  - name: web_capture
+    group: web
+    use: deerflow.community.browserless.tools:web_capture_tool
+    base_url: http://localhost:3032
+    # token: $BROWSERLESS_TOKEN # required for Browserless Cloud; omit for self-hosted (a $VAR that is unset fails startup)
+    output_format: png
+    full_page: true
+    viewport_width: 1280
+    viewport_height: 720
+    # allow_private_addresses: false # SSRF guard; keep false in production. Set true ONLY to capture internal targets.
+```
+
+Chụp các trang web đã kết xuất bằng `/screenshot` của Browserless và trình bày hình ảnh thông qua hệ thống artifact của DeerFlow. Tính năng này hữu ích cho bằng chứng trực quan, kiểm tra UI và các trang nặng JavaScript nơi việc trích xuất Markdown là chưa đủ. Mặc định nó từ chối các URL phân giải tới địa chỉ riêng tư, loopback, dùng chung (`100.64.0.0/10`, được CGNAT và Tailscale sử dụng), địa chỉ không toàn cầu khác hoặc địa chỉ metadata đám mây; chỉ đặt `allow_private_addresses: true` khi bạn chủ ý nhắm tới một host nội bộ.
+
+### Tìm kiếm hình ảnh (Image search)
+
+<Tabs items={["DuckDuckGo (mặc định)", "InfoQuest", "Serper", "Brave"]}>
+  <Tabs.Tab>
+```yaml
+tools:
+  - name: image_search
+    group: web
+    use: deerflow.community.image_search.tools:image_search_tool
+```
+Không cần API key. Cấu hình mặc định, phù hợp cho phát triển và sử dụng thông thường.
+  </Tabs.Tab>
+  <Tabs.Tab>
+```yaml
+tools:
+  - name: image_search
+    group: web
+    use: deerflow.community.infoquest.tools:image_search_tool
+    api_key: $INFOQUEST_API_KEY
+```
+Yêu cầu API key của InfoQuest.
+  </Tabs.Tab>
+  <Tabs.Tab>
+```yaml
+tools:
+  - name: image_search
+    group: web
+    use: deerflow.community.serper.tools:image_search_tool
+    api_key: $SERPER_API_KEY
+```
+Kết quả Google Images qua Serper. Yêu cầu API key của [Serper](https://serper.dev). Dùng chung `SERPER_API_KEY` với công cụ `web_search` của Serper.
+  </Tabs.Tab>
+  <Tabs.Tab>
+```yaml
+tools:
+  - name: image_search
+    group: web
+    use: deerflow.community.brave.tools:image_search_tool
+    api_key: $BRAVE_SEARCH_API_KEY
+```
+Kết quả hình ảnh độc lập qua Brave Image Search. Yêu cầu khóa [Brave Search API](https://brave.com/search/api/). Dùng chung `BRAVE_SEARCH_API_KEY` với công cụ `web_search` của Brave.
+  </Tabs.Tab>
+</Tabs>
+
+## Nhóm công cụ (Tool groups)
+
+Nhóm công cụ cho phép bạn tổ chức các công cụ thành các tập hợp có tên và giới hạn những nhóm nào mà một custom agent có thể truy cập.
+
+```yaml
+tool_groups:
+  - name: research
+    tools:
+      - web_search
+      - web_fetch
+      - image_search
+  - name: coding
+    tools:
+      - bash
+      - read_file
+      - write_file
+      - str_replace
+      - glob
+      - grep
+```
+
+Custom agent sau đó có thể tham chiếu một nhóm theo tên trong cấu hình của nó, giới hạn quyền truy cập công cụ chỉ trong tập liên quan.
+
+## Tìm kiếm công cụ (tải trì hoãn)
+
+Khi bạn có nhiều công cụ (đặc biệt từ nhiều máy chủ MCP), việc tải tất cả lên trước sẽ làm tăng mức dùng ngữ cảnh và có thể gây nhiễu cho mô hình. Tính năng tìm kiếm công cụ giải quyết vấn đề này:
+
+```yaml
+tool_search:
+  enabled: true
+```
+
+Khi bật, các công cụ không được liệt kê trực tiếp trong ngữ cảnh của mô hình. Thay vào đó, chúng có thể được khám phá tại runtime thông qua công cụ tích hợp sẵn `tool_search`. Agent tìm kiếm theo tên hoặc mô tả và các công cụ khớp sẽ được tải vào ngữ cảnh theo nhu cầu.
+
+Điều này đặc biệt hữu ích khi các máy chủ MCP cung cấp hàng chục công cụ.
+
+<Cards num={2}>
+  <Cards.Card title="Tích hợp MCP" href="/docs/harness/mcp" />
+  <Cards.Card title="Kỹ năng (Skills)" href="/docs/harness/skills" />
+</Cards>

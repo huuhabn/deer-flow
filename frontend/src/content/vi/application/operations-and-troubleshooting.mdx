@@ -1,0 +1,186 @@
+---
+title: Vận hành và Xử lý sự cố
+description: Trang này trình bày các tác vụ vận hành hằng ngày và giải pháp cho các sự cố thường gặp khi chạy DeerFlow App.
+---
+
+import { Callout } from "nextra/components";
+
+# Vận hành và Xử lý sự cố
+
+Trang này trình bày các tác vụ vận hành hằng ngày và giải pháp cho các sự cố thường gặp khi chạy DeerFlow App.
+
+## Tệp log
+
+Tất cả các dịch vụ ghi log vào thư mục `logs/` khi được khởi chạy bằng `make dev`:
+
+| Tệp                  | Dịch vụ                                   |
+| -------------------- | ----------------------------------------- |
+| `logs/gateway.log`   | FastAPI Gateway API và agent runtime      |
+| `logs/frontend.log`  | Next.js frontend dev server               |
+| `logs/nginx.log`     | nginx reverse proxy                       |
+
+Theo dõi log theo thời gian thực:
+
+```bash
+tail -f logs/gateway.log
+```
+
+Điều chỉnh mức độ log runtime trong `config.yaml`:
+
+```yaml
+log_level: debug # debug | info | warning | error
+```
+
+## Kiểm tra sức khỏe (Health checks)
+
+Sử dụng địa chỉ và cổng nginx cho workspace của bạn (ở đây hiển thị với giá trị mặc định). Các lệnh kiểm tra này hoạt động từ máy host với cả tiến trình cục bộ và Docker Compose.
+
+```bash
+# Tiến trình Gateway có đang phản hồi không?
+curl -i http://localhost:2026/health
+
+# Các thành phần phụ thuộc cần thiết để phục vụ lượt chạy đã sẵn sàng chưa?
+curl -i http://localhost:2026/health/ready
+```
+
+Nếu liveness trả về 200 nhưng readiness trả về 503, hãy kiểm tra nội dung phản hồi readiness để biết thành phần phụ thuộc nào đang gặp lỗi.
+
+## Nâng cấp một bản checkout hiện có
+
+Giữ nguyên các tệp `config.yaml`, `.env` và `extensions_config.json` hiện có của bạn; đừng chạy lại `make config`. Dừng chế độ bạn đang sử dụng, kéo bản cập nhật về, sau đó khởi động lại đúng chế độ đó:
+
+| Chế độ hiện tại       | Dừng               | Kéo cập nhật và khởi động lại                |
+| --------------------- | ------------------ | -------------------------------------------- |
+| Phát triển cục bộ     | `make stop`        | `git pull --ff-only && make dev`             |
+| Production cục bộ     | `make stop`        | `git pull --ff-only && make start`           |
+| Phát triển Docker     | `make docker-stop` | `git pull --ff-only && make docker-start`    |
+| Production Docker     | `make down`        | `git pull --ff-only && make up`              |
+
+Không chạy `make docker-init` sau mỗi lần `git pull`; lệnh này chỉ dành cho việc thiết lập sandbox image lần đầu. Nếu phiên bản mới cần thêm các trường cấu hình, hãy chạy `make config-upgrade` trước khi khởi động lại. Lệnh này giữ nguyên các giá trị hiện có và ghi ra tệp `config.yaml.bak` trước khi thay đổi tệp.
+
+## Các sự cố thường gặp
+
+### Ứng dụng đã tải nhưng agent không phản hồi
+
+1. Kiểm tra `logs/gateway.log` để tìm lỗi khởi động.
+2. Xác minh model của bạn được cấu hình đúng trong `config.yaml` với API key hợp lệ.
+3. Xác nhận biến môi trường API key đã được thiết lập trong shell đã chạy `make dev`.
+4. Kiểm tra trực tiếp endpoint của model bằng `curl` để loại trừ sự cố mạng.
+
+---
+
+### Lỗi API của model trong phản hồi của agent
+
+Agent báo lỗi như `"No chat models are configured"` hoặc `"model not found"`:
+
+- Kiểm tra mục `models:` trong `config.yaml` có ít nhất một mục.
+- Xác minh trường `name:` khớp với tên bạn đang yêu cầu trên giao diện UI.
+- Kiểm tra `api_key:` có tham chiếu đúng biến môi trường và biến đó đã được thiết lập chưa.
+
+---
+
+### Build frontend thất bại với lỗi `BETTER_AUTH_SECRET`
+
+```
+Error: BETTER_AUTH_SECRET is required
+```
+
+Thiết lập biến môi trường trước khi build:
+
+```bash
+export BETTER_AUTH_SECRET=$(openssl rand -base64 32)
+pnpm build
+```
+
+Hoặc đặt biến này trong tệp `.env` ở thư mục gốc repo.
+
+---
+
+### Lỗi công cụ liên quan đến Sandbox
+
+Nếu các công cụ tệp (`read_file`, `ls`, `bash`) thất bại với lỗi quyền truy cập hoặc đường dẫn:
+
+1. Với `LocalSandboxProvider`, kiểm tra xem các công cụ tệp có thể truy cập thư mục dữ liệu thread hay không. Chuyển sang provider có cô lập nếu bạn cần dùng Bash.
+2. Với container sandbox: xác minh Docker (hoặc Apple Container) đang chạy và sandbox image có thể truy cập được.
+3. Với K8s Provisioner: kiểm tra dịch vụ provisioner đang hoạt động bình thường (`curl http://localhost:8002/health`) và có thể kết nối tới K8s cluster.
+
+---
+
+### SQLite báo lỗi `database is locked`
+
+Lỗi này thường có nghĩa SQLite đang xử lý các thao tác ghi đồng thời từ nhiều người dùng hoặc các lượt chạy agent kéo dài. SQLite hỗ trợ đọc đồng thời, nhưng chỉ một tiến trình ghi có thể giữ khóa cơ sở dữ liệu tại một thời điểm. Trong DeerFlow, thao tác ghi checkpoint và ghi dữ liệu ứng dụng dùng chung cùng một tệp cơ sở dữ liệu SQLite.
+
+Đối với production hoặc triển khai nhiều người dùng, hãy chuyển sang Postgres:
+
+```yaml
+database:
+  backend: postgres
+  postgres_url: $DATABASE_URL
+
+run_events:
+  backend: db
+```
+
+Chỉ nên giữ SQLite cho phát triển cục bộ, triển khai một người dùng hoặc các môi trường đánh giá ngắn hạn.
+
+---
+
+### K8s Provisioner không kết nối được
+
+```
+Connection refused: http://provisioner:8002
+```
+
+- Đảm bảo dịch vụ provisioner đang chạy: `docker compose ps`.
+- Kiểm tra `K8S_API_SERVER` được đặt đúng (phải trỏ tới K8s API từ bên trong container, không phải `localhost`).
+- Xác minh `~/.kube/config` đã được mount và cluster có thể truy cập được từ host chạy container.
+
+---
+
+### Công cụ MCP không được nạp
+
+Nếu các công cụ MCP xuất hiện trong `extensions_config.json` nhưng không khả dụng trong agent:
+
+1. Kiểm tra `logs/gateway.log` để tìm lỗi khởi tạo MCP.
+2. Xác minh lệnh của MCP server đã được cài đặt (`npx`, `uvx` hoặc tệp nhị phân tương ứng).
+3. Chạy thử lệnh của server một cách thủ công để xác nhận nó khởi động không lỗi.
+4. Đặt `log_level: debug` để xem chi tiết đầu ra khi nạp MCP.
+
+---
+
+### Memory không được lưu giữ qua các phiên
+
+- Xác minh `memory.enabled: true` trong `config.yaml`.
+- Kiểm tra đường dẫn lưu trữ có quyền ghi hay không: `ls -la backend/.deer-flow/`.
+- Tìm lỗi cập nhật memory trong `logs/gateway.log` (tìm kiếm từ khóa "memory").
+
+## Sao lưu dữ liệu
+
+Sao lưu các backend lưu trữ mà bạn đang sử dụng:
+
+- `backend/.deer-flow/threads/` cho thư mục làm việc của thread, tệp tải lên và artifact.
+- `backend/.deer-flow/memory.json` và `backend/.deer-flow/agents/` cho memory đã học.
+- `${database.sqlite_dir}/deerflow.db` khi sử dụng `database.backend: sqlite` (mặc định: `.deer-flow/data/deerflow.db`).
+- Sao lưu (dump) cơ sở dữ liệu định kỳ khi sử dụng `database.backend: postgres`.
+- Tệp `checkpointer.connection_string` kiểu cũ nếu bản triển khai của bạn vẫn cấu hình một `checkpointer` độc lập.
+
+Trong các bản triển khai Docker, hãy sao lưu các đường dẫn host được bind-mount thay vì hệ thống tệp bên trong container.
+
+## Khởi động lại các dịch vụ
+
+Để khởi động lại một dịch vụ (triển khai cục bộ):
+
+```bash
+make stop
+make dev
+```
+
+Các script khởi động lại từng dịch vụ riêng lẻ nằm trong `scripts/`. Để khởi động lại có mục tiêu, bạn có thể dừng và khởi chạy lại từng tiến trình thủ công bằng PID trong các tệp log.
+
+<Cards num={2}>
+  <Cards.Card
+    title="Hướng dẫn triển khai"
+    href="/docs/application/deployment-guide"
+  />
+  <Cards.Card title="Cấu hình" href="/docs/application/configuration" />
+</Cards>

@@ -1,0 +1,85 @@
+---
+title: Checkpoint và Delta Channel
+description: Cách DeerFlow lưu trữ bền vững trạng thái thread, và cách database.checkpoint_channel_mode lựa chọn giữa checkpoint thông điệp đầy đủ và checkpoint delta LangGraph DeltaChannel. Các khái niệm, cấu trúc lưu trữ và lộ trình đọc tài liệu.
+asIndexPage: true
+---
+
+import { Callout } from "nextra/components";
+
+# Checkpoint và Delta Channel
+
+<Callout type="info" emoji="🗃️">
+  Một checkpoint là trạng thái được lưu trữ của một thread tại một bước. `database.checkpoint_channel_mode`
+  quyết định cách lưu trữ kênh thông điệp bên trong nó: `full` giữ toàn bộ danh sách thông điệp trong
+  mọi checkpoint, `delta` bỏ danh sách khỏi các checkpoint theo từng bước, nối thêm các ghi nhận của mỗi bước,
+  và tái tạo lại danh sách khi có yêu cầu đọc cần đến nó. Giá trị mặc định là `full`.
+</Callout>
+
+Mỗi lần chạy DeerFlow đều ghi trạng thái thread vào một checkpoint sau mỗi bước: danh sách thông điệp, mục tiêu, handle của sandbox, ngữ cảnh bền vững, và bất kỳ kênh nào được đóng góp bởi middleware. Danh sách thông điệp chiếm phần lớn trạng thái đó trong một phiên chạy dài, vì vậy cách nó được biểu diễn trên đĩa sẽ quyết định lượng dữ liệu mà kho lưu trữ giữ lại sau N lượt: chế độ `full` giữ lại một lượng dữ liệu bậc hai, còn chế độ `delta` thu nhỏ thành phần bậc hai đó theo một hệ số do tần suất snapshot thiết lập thay vì loại bỏ hoàn toàn. Tài liệu này trình bày cả hai cách biểu diễn, công tắc lựa chọn, và chi phí của từng lựa chọn đối với người vận hành.
+
+## Cách đọc tài liệu này
+
+| Đối tượng độc giả | Bắt đầu với |
+| --- | --- |
+| Người dùng chat | Trang này, [Bắt đầu nhanh](/docs/harness/checkpoints/quick-start), [Chế độ kênh](/docs/harness/checkpoints/modes) |
+| Người vận hành | [Bắt đầu nhanh](/docs/harness/checkpoints/quick-start), [Tần suất Snapshot](/docs/harness/checkpoints/cadence), [Bộ nhớ đệm lịch sử](/docs/harness/checkpoints/history-cache), [Vận hành Checkpoint](/docs/harness/checkpoints/operations), [Khả năng quan sát](/docs/harness/checkpoints/observability), [Khắc phục sự cố](/docs/harness/checkpoints/troubleshooting) |
+| Nhà phát triển tích hợp | [Chế độ kênh](/docs/harness/checkpoints/modes), [Tiếp tục và Khôi phục](/docs/harness/checkpoints/resume-and-rollback), [Tài liệu tham khảo](/docs/harness/checkpoints/reference) |
+
+## Các khái niệm
+
+- **Checkpoint**: các giá trị kênh của một thread tại một bước, cộng với metadata mà LangGraph đính kèm vào nó — checkpoint id, liên kết cha, các pending writes, bộ đếm. Mọi thao tác đọc, tiếp tục (resume) và phân nhánh (branch) đều bắt đầu từ một checkpoint.
+- **Channel (Kênh)**: một trường trong schema trạng thái của thread, có kiểu giá trị và quy tắc cập nhật riêng. Một graph đã biên dịch mang theo một bảng kênh quyết định cách mỗi kênh được lưu trữ và hợp nhất. Chế độ chỉ thay đổi kênh `messages`.
+- **Reducer**: hàm gộp các ghi nhận (writes) đầu vào vào giá trị của một kênh. Reducer thông điệp của chế độ delta là `merge_message_writes`, áp dụng ngữ nghĩa `add_messages` trong thời gian tuyến tính.
+
+## Tại sao delta tồn tại
+
+Trong chế độ `full`, mọi checkpoint đều mang toàn bộ các giá trị kênh, nên mỗi bước đều tuần tự hóa lại toàn bộ danh sách thông điệp, và tất cả các checkpoint đó đều được giữ lại: tổng dung lượng lưu trữ tăng theo O(N²) theo số lượt.
+
+Trong chế độ `delta`, danh sách thông điệp là một LangGraph `DeltaChannel`. Một checkpoint không phải snapshot sẽ không lưu giá trị thông điệp trong `channel_values`, các cập nhật của mỗi bước được nối thêm dưới dạng writes, và thao tác đọc sẽ tái tạo danh sách bằng cách chạy lại (replay) các writes tổ tiên qua reducer. Điều đó loại bỏ việc tuần tự hóa toàn bộ danh sách khỏi hầu hết các checkpoint — nhưng không loại bỏ số hạng bậc hai, bởi vì cứ mỗi `snapshot_frequency` lần ghi, một `_DeltaSnapshot` sẽ giữ **toàn bộ** danh sách thông điệp tính đến bước đó, và các snapshot này được giữ lại như mọi checkpoint khác.
+
+Đặt K là `snapshot_frequency`. Hai đại lượng mà một kế hoạch dung lượng phụ thuộc vào là khác nhau:
+
+| Đại lượng | `full` | `delta` |
+| --- | --- | --- |
+| Chi phí biên của một bước | Tuần tự hóa lại toàn bộ danh sách thành thêm một checkpoint được giữ lại | Nối thêm các writes của bước đó; cứ mỗi K lần ghi cũng lưu một snapshot toàn bộ danh sách |
+| Tổng lượng dữ liệu giữ lại sau N lượt | O(N²) | O(N²/K + N) |
+
+Do đó, delta chia thành phần bậc hai cho xấp xỉ K — mặc định là `10` — thay vì xóa bỏ nó. Ít snapshot hơn đồng nghĩa với phần dư nhỏ hơn *và* đọc chậm hơn, vì quá trình tái tạo (materialization) phải chạy lại từ snapshot gần nhất ([Tần suất Snapshot](/docs/harness/checkpoints/cadence)). Hiện chưa có cơ chế nào trong DeerFlow cắt tỉa (prune) các snapshot đó, vì vậy hãy ước lượng kích thước kho lưu trữ từ tổng lượng giữ lại thay vì từ chi phí ghi của từng bước ([Vận hành Checkpoint](/docs/harness/checkpoints/operations)).
+
+| | `full` | `delta` |
+| --- | --- | --- |
+| Payload của checkpoint | Đầy đủ `channel_values`, bao gồm danh sách thông điệp | Không có blob thông điệp ở các bước không phải snapshot; một sentinel `_DeltaSnapshot` blob xuất hiện sau mỗi `snapshot_frequency` lần ghi |
+| Cập nhật bước | Được gộp vào payload của checkpoint tiếp theo | Được lưu dưới dạng writes theo từng bước |
+| Đường dẫn đọc | Sử dụng trực tiếp các giá trị đã lưu | Tái tạo từ snapshot lưu gần nhất cộng với các writes được chạy lại |
+| Tổng lượng dữ liệu giữ lại sau N lượt | O(N²) | O(N²/K + N), với K = `snapshot_frequency` |
+
+Chế độ này là một **lựa chọn ở cấp tiến trình và yêu cầu khởi động lại**. Mỗi tiến trình phân giải nó một lần, trước khi graph đầu tiên được biên dịch, và không thể thay đổi sau đó; mọi tiến trình dùng chung một cơ sở dữ liệu checkpoint phải dùng cùng một giá trị. [Bắt đầu nhanh](/docs/harness/checkpoints/quick-start) trình bày về công tắc này, và [Tần suất Snapshot](/docs/harness/checkpoints/cadence) trình bày về tham số bị đóng băng thứ hai, tần suất snapshot.
+
+## Thuật ngữ
+
+| Thuật ngữ | Ý nghĩa |
+| --- | --- |
+| Checkpoint | Các giá trị kênh được lưu trữ của một thread tại một bước, cộng với metadata checkpoint của LangGraph. |
+| Channel | Một trường trong schema trạng thái của thread, có kiểu giá trị và quy tắc cập nhật riêng. |
+| Reducer | Hàm gộp các writes vào giá trị của một kênh. |
+| Delta channel (`DeltaChannel`) | Kênh reducer của LangGraph không giữ giá trị đầy đủ trong checkpoint mà tái tạo nó bằng cách chạy lại các writes tổ tiên. |
+| Sentinel | Dấu hiệu được lưu thay cho một delta channel trong `channel_values`; một `_DeltaSnapshot` đã lưu sẽ kết thúc quá trình duyệt tổ tiên cho kênh đó. |
+| Seed | Giá trị được lưu tại tổ tiên gần nhất có `channel_values` được điền sẵn. Quá trình tái tạo bắt đầu từ đây. |
+| Writes | Các cập nhật kênh theo từng bước được lưu trong bảng riêng của chúng. Trong chế độ delta, chúng là trạng thái chạy lại cốt lõi, không phải rác. |
+| Materialize (Tái tạo) | Khôi phục giá trị của một kênh từ seed cộng với các writes được chạy lại. |
+| Cadence (`snapshot_frequency`) | Số lần ghi theo từng bước trôi qua trước khi một snapshot thông điệp đầy đủ được lưu. |
+| Ancestor chain (Chuỗi tổ tiên) | Chuỗi cha của checkpoint. Lịch sử của một delta checkpoint là một hàm thuần túy của chuỗi tổ tiên đã đóng (sealed) của nó. |
+| Fork | Một nhánh con thứ hai của cùng một checkpoint. Chế độ delta không thể fork đúng cách; thay vào đó, một thao tác resume được tuyến tính hóa lên phần đầu (head). |
+| Linearization (Tuyến tính hóa) | Biểu diễn lại một thao tác resume từ checkpoint cũ hơn thành một ghi nhận kiểu thay thế (replace-style write) trên head hiện tại. |
+| Rollback (Khôi phục) | Khôi phục lại head trước khi chạy sau một phiên chạy bị hủy. |
+| Compaction (Nén) | Thay thế danh sách thông điệp bằng một bản tóm tắt, được ghi thông qua `Overwrite` để thao tác thay thế không bị reducer nối thêm ghi đè. |
+| Retention / prune (Lưu giữ / cắt tỉa) | Xóa các hàng checkpoint. Trong chế độ delta, các hàng writes mà quá trình tái tạo phụ thuộc vào phải được giữ lại. |
+| Cache (Bộ nhớ đệm) | Bộ nhớ đệm lịch sử chỉ dành cho delta giúp ghi nhớ (memoize) các lịch sử kênh đã được tái tạo. |
+| Frozen (Đóng băng) | Được phân giải một lần cho mỗi tiến trình trước khi graph đầu tiên được dựng; một giá trị khác sau đó sẽ gây lỗi, và việc thay đổi nó cần khởi động lại. |
+| Gateway / embedded | Đường dẫn Gateway bất đồng bộ so với đường dẫn TUI đồng bộ hoặc `DeerFlowClient` nội tiến trình. |
+
+<Cards num={3}>
+  <Cards.Card title="Bắt đầu nhanh" href="/docs/harness/checkpoints/quick-start" />
+  <Cards.Card title="Chế độ kênh" href="/docs/harness/checkpoints/modes" />
+  <Cards.Card title="Tần suất Snapshot" href="/docs/harness/checkpoints/cadence" />
+</Cards>

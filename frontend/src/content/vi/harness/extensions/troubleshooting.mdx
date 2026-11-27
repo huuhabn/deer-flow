@@ -1,0 +1,205 @@
+---
+title: Xử lý sự cố
+description: Hướng dẫn tra cứu sự cố extension theo triệu chứng. Mỗi mục trích dẫn chính xác dòng log hoặc thông báo lỗi, giải thích nguyên nhân và đưa ra cách khắc phục, từ cài đặt và khởi động đến middleware, lifecycle hook, dịch vụ và route.
+---
+
+import { Callout } from "nextra/components";
+
+# Xử lý sự cố
+
+Mọi chẩn đoán extension trong log của Gateway đều bắt đầu bằng `Extension <use>:`, trong đó `<use>` là entry point của bản ghi, ví dụ `Extension deerflow_extension_hello:install:`. Hãy tìm tiền tố đó trong log trước tiên. Dưới `make dev`, Gateway ghi vào `logs/gateway.log`; trong Docker, hãy dùng `make docker-logs` hoặc `docker compose logs gateway`.
+
+Các lệnh của trình quản lý báo lỗi trên stderr dưới dạng `extension command failed: <reason>` với mã thoát 1.
+
+## Extension dường như không được nạp
+
+### Không thấy dòng `Extensions loaded` nào cả
+
+Gateway ghi log `Extensions loaded: N/M (...)` ở mức INFO bất cứ khi nào `plugins:` có ít nhất một mục. Không có dòng đó nghĩa là Gateway chưa đọc danh sách `plugins:` nào:
+
+- **Gateway chưa được khởi động lại.** Extension chỉ nạp lúc khởi động.
+- **Gateway đọc một tệp `config.yaml` khác.** Cả trình quản lý và Gateway đều tuân theo `DEER_FLOW_CONFIG_PATH`; nếu một tiến trình đặt biến này còn tiến trình kia không, chúng sẽ dùng hai tệp khác nhau. Xem [Vận hành Extension](/docs/harness/extensions/operations).
+- **Bản ghi đã bị đặt vào `extensions_config.json`.** `plugins:` chỉ được đọc từ `config.yaml`.
+
+### `Extensions loaded: 0/1 (none)`
+
+Mục đã được đọc nhưng không nạp được. Dòng lỗi ngay phía trên sẽ nêu lý do; các mục bên dưới bao phủ từng trường hợp. Gateway vẫn tiếp tục chạy không có extension trừ khi bản ghi có `required: true`.
+
+### `could not resolve extension entry point: Could not import module <module>. Missing dependency '<module>'...`
+
+Module chưa được cài đặt trong môi trường của Gateway. Hãy cài gói qua trình quản lý thay vì `pip install`, để nó nằm trong `backend/uv.lock` và trong các image được build từ đó. Nếu bạn đã cài mà vẫn thấy lỗi này, hãy kiểm tra xem giá trị `use` có viết đúng đường dẫn import chứ không phải tên phân phối: `deerflow_extension_hello:install`, không phải `deerflow-extension-hello:install`.
+
+### `could not resolve extension entry point: Module <module> does not define a <name> attribute/class`
+
+Module import được, nhưng hàm phía sau dấu hai chấm không tồn tại. Hãy sửa `use`.
+
+### `could not resolve extension entry point: <value> doesn't look like a variable path`
+
+`use` thiếu dấu `:`. Nó phải là `module.path:install`.
+
+### `extension entry point is not callable: <type>`
+
+`use` trỏ tới thứ gì đó không phải hàm, chẳng hạn một hằng số cấp module.
+
+### `extension requires extension-api <declared>, host provides <version>`
+
+Dấu đánh dấu `@extension(api=...)` nằm ngoài phạm vi mà host này chấp nhận. Trước 1.0, host chấp nhận cùng `0.minor` với patch nhỏ hơn hoặc bằng của chính nó.
+
+- Phiên bản khai báo **mới hơn** host (ví dụ `0.3.0` trên host `0.2.1`): nâng cấp DeerFlow, hoặc cài bản phát hành extension được build cho host này.
+- Phiên bản khai báo có **patch mới hơn** host (ví dụ `0.2.2` trên host `0.2.1`): nâng cấp DeerFlow, hoặc cài bản phát hành extension khai báo `0.2.1` trở xuống.
+- Phiên bản khai báo ở **minor cũ hơn** (ví dụ `0.1.0` trên host `0.2.1`): nâng cấp extension lên bản phát hành viết cho minor của host.
+
+Thông báo gợi ý `pip install 'deerflow-extension-api>=<declared>,<...'`. Phiên bản contract của host được cố định bởi `uv.lock` của chính nó, nên với một extension cũ hơn thì gợi ý đó không áp dụng được: hãy sửa extension, không phải host.
+
+### `extension declares invalid extension-api version marker of type <type>; expected a dotted numeric string such as '0.1'`
+
+`__deerflow_api__` đã bị đặt thành thứ gì đó khác với chuỗi dạng `"0.2.0"`. Hãy dùng decorator `@extension(api="0.2.0")`.
+
+### `install() failed: <error>`
+
+Hàm `install()` của bạn đã ném ngoại lệ. Mọi thứ nó đăng ký trước khi ném lỗi đều bị rollback và Gateway tiếp tục với extension kế tiếp. Traceback đi ngay sau dòng này. Hãy giữ `install()` chỉ làm việc đăng ký: mở kết nối và khởi chạy tác vụ nền trong một [ExtensionService](/docs/harness/extensions/services-and-routes).
+
+### Thay đổi mã của tôi không có tác dụng
+
+Các thư mục cục bộ được cài đặt dưới dạng snapshot trong `backend/extensions/sources/`, không phải liên kết editable. Hãy chạy `make extension-upgrade SOURCE=<cùng đường dẫn tuyệt đối>` và khởi động lại. Trong Docker, cần build lại image nữa.
+
+## Gateway không khởi động
+
+### `ExtensionLoadError: required extension <use> failed to load`
+
+Một bản ghi có `required: true` đã thất bại. Cùng thông báo đó có thể kết thúc bằng `is not callable`, `could not inspect api marker`, `declares invalid api marker`, `declares incompatible api <version>`, hoặc `failed to install` tùy theo bước. Dòng log ngay trước nó chứa nguyên nhân. Khôi phục bằng `make extension-disable NAME=<name>` hoặc đặt `required: false`, sau đó khởi động lại. Xem [Vận hành Extension](/docs/harness/extensions/operations).
+
+### `extension table_prefix '<prefix>' would hide host-owned table(s) [...] from alembic autogenerate`
+
+`table_prefix` của bản ghi là tiền tố của một tên bảng DeerFlow. Lỗi này luôn hủy khởi động, ngay cả với bản ghi bị tắt hoặc tùy chọn. Hãy chọn tiền tố cụ thể hơn, như `acme_audit_`.
+
+### Lỗi kiểm tra hợp lệ cho `plugins` khi nạp `config.yaml`
+
+Ví dụ `Extra inputs are not permitted` hoặc `String should have at least 1 character` dưới `table_prefix`. Bản ghi từ chối khóa lạ và `table_prefix` rỗng. Hãy sửa bản ghi; đây là lỗi cấu hình nên nó dừng Gateway bất kể `required` đặt thế nào.
+
+## Lệnh cài đặt và quản lý thất bại
+
+| Thông báo sau `extension command failed:`                                                                 | Nguyên nhân và cách khắc phục                                                                                   |
+| --------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `extension installation requires uv 0.8.0 or newer`                                                        | Nâng cấp uv, lý tưởng nhất là lên đúng phiên bản được ghim trong `backend/Dockerfile`                           |
+| `extension has no pyproject.toml: <path>`                                                                  | Thư mục không phải thư mục gốc của một gói                                                                      |
+| `extension pyproject.toml must declare project.name`                                                       | Thêm `[project] name = ...`                                                                                     |
+| `extension must declare exactly one 'deerflow.extensions' entry point`                                     | Khai báo một mục dưới `[project.entry-points."deerflow.extensions"]`                                            |
+| `invalid 'deerflow.extensions' entry point target`                                                         | Giá trị entry-point phải là `module.path:function`                                                              |
+| `distribution '<name>' must expose exactly one 'deerflow.extensions' entry point`                          | Gói từ index hoặc Git không khai báo hoặc khai báo nhiều entry point trong nhóm đó                              |
+| `distribution '<name>' extension entry point could not be loaded`                                          | Việc import entry point ném lỗi trong môi trường đã đồng bộ, hoặc nó không callable. Hãy kiểm thử `import` ở cục bộ |
+| `local extension snapshot contains a likely sensitive file: <name>`                                        | Xóa tệp `.env`, khóa hoặc thông tin xác thực khỏi thư mục, hoặc build từ một bản sao sạch                       |
+| `local extension snapshots cannot contain symbolic links or junctions`                                     | Thay thế các liên kết bằng tệp thật                                                                             |
+| `local extension sources must be directories so they can be snapshotted for deployment`                    | Bạn đã truyền một tệp cục bộ, như file wheel. Hãy truyền thư mục gói                                            |
+| `extension source is already installed: <path>`                                                            | Dùng `make extension-upgrade`                                                                                   |
+| `extension source is not installed: <path>; use install` / `extension '<name>' is not installed; use install` | `upgrade` chỉ thay thế các bản đã cài sẵn                                                                    |
+| `Git SSH shorthand is not deployable; ...` / `remote Git sources must use public HTTPS; ...`               | Dùng `git+https://host/org/repo.git@<commit>`                                                                   |
+| `remote extension sources must use HTTPS`                                                                  | HTTP thường chỉ được chấp nhận cho các host loopback                                                            |
+| `extension source URLs cannot contain embedded credentials` / `... credential-like query parameters`        | Cấu hình thông tin xác thực index trong uv thay vì đặt trong URL                                                |
+| `file URLs are not deployable; ...` / `local path references are not deployable; ...`                      | Truyền một thư mục cục bộ thay thế                                                                              |
+| `uv.lock contains a local dependency source outside the backend Docker build context`                      | Quá trình phân giải đã lấy một tệp cục bộ, thường qua `UV_FIND_LINKS` hoặc một index cục bộ. Thao tác đã bị rollback; hãy gỡ thiết lập đó |
+| `expected exactly one configured extension matching '<name>'`                                              | Không có hoặc có nhiều bản ghi khớp `NAME`. Kiểm tra `make extension-list`                                      |
+| `configured extension '<name>' has no managed package metadata`                                            | Bản ghi viết tay không có `package`; hãy tự xóa nó khỏi `config.yaml`                                           |
+| `multiple configured plugins conflict with extension '<name>'`                                             | Bản ghi khác đã dùng `name` hoặc `package` này với `use` khác. Xóa bản ghi cũ. Trong lúc `upgrade`, điều này cũng có nghĩa phiên bản mới đã đổi đích entry-point: hãy gỡ bỏ và cài lại |
+| `config.yaml contains duplicate top-level plugins keys`                                                    | Gộp hai khối `plugins:` lại                                                                                     |
+| `DeerFlow config not found: <path>`                                                                         | Chạy `make config`, hoặc trỏ `DEER_FLOW_CONFIG_PATH` tới đúng tệp                                               |
+| `extension installation recovery preserved a concurrent dependency-file edit` (hoặc `removal`, `config edit`) | Ai đó đã sửa các tệp giữa chừng thao tác. Xem lại `git diff` và thử lại                                      |
+| `extension operation failed and the restored environment could not be synchronized; original failure: ...` | Quá trình rollback đã khôi phục tệp nhưng `uv sync` thất bại. Chạy `cd backend && uv sync --locked --all-packages` |
+
+Một lệnh quản lý có vẻ bị treo thường đang chờ lệnh khác đang giữ `.deer-flow/extension-manager.lock`.
+
+## Sự cố Middleware
+
+### `placement <NAME> fell back to a secondary anchor (primary anchor middleware is absent from this stack); ...`
+
+Đây là cảnh báo. Middleware mà placement thường neo vào không có mặt trong chuỗi cụ thể này, nên host đã dùng quy tắc kế tiếp. Với `TOOL_RAW` ở phạm vi subagent, điều này xảy ra trên mỗi lần build subagent và nhánh dự phòng vẫn đáp ứng cam kết. Với bất kỳ placement nào khác, hãy kiểm tra xem bạn có còn quan sát được đúng thứ mình kỳ vọng không. Xem [Đóng góp Middleware](/docs/harness/extensions/middleware).
+
+### `<Class>.<hook> failed and was skipped: <error>`
+
+Hook của bạn đã ném lỗi. Host khôi phục mà không lặp lại lệnh gọi mô hình hay tool. Các biến thể thường gặp:
+
+- `... did not call the downstream handler`: hook wrap của bạn trả về mà không gọi `handler`. Host đã gọi giúp bạn.
+- `... called the downstream handler more than once`: hook wrap của bạn đã thử lại. Chỉ lần gọi đầu tiên được tính.
+
+### `contribute_middlewares() failed: <error>`
+
+Contributor của bạn đã ném lỗi, nên agent này được xây dựng không có middleware của bạn. Nó được gọi ở mỗi lần lắp ráp agent; hãy kiểm tra các giả định theo từng lần gọi như thiếu `agent_name`.
+
+### `contribution <n> must be a MiddlewarePlacement, got <type>` (hoặc `has invalid scope`, `invalid placement`, `invalid order`, `middleware must be an AgentMiddleware`)
+
+Một mục trả về từ contributor của bạn có sai kiểu. `order` phải là `int` (không phải `bool`), và `middleware` phải là một thực thể LangChain `AgentMiddleware`.
+
+### `Middleware ordering constraint violated: ... Contributed by: <use>.`
+
+Lỗi cứng: không thể xây dựng agent. Stack cuối cùng đã vi phạm một trong các bất biến thứ tự của host. Hãy báo cáo kèm toàn bộ thông báo; đóng góp extension chỉ rơi vào các điểm neo placement, nên điều này không nên xảy ra với contract công khai.
+
+### Middleware của tôi sửa đổi request hoặc kết quả, nhưng không có gì thay đổi
+
+Đúng như thiết kế. Các hook wrap của extension chỉ mang tính quan sát trong bản phát hành này: host luôn chuyển tiếp request gốc và trả về kết quả thực.
+
+### Middleware của tôi không thấy gì trong các run thông thường
+
+Có thể nó chỉ triển khai bản sync `wrap_tool_call` hoặc `wrap_model_call`. Các run của Gateway đều là async; hãy triển khai cả `awrap_tool_call` hoặc `awrap_model_call`.
+
+## Lifecycle hook và observer
+
+### `Extension <use>: on_task_start timed out for task <id>; the 3.0s notification budget was spent`
+
+Tất cả các task-lifecycle contributor dùng chung ngân sách 3 giây cho mỗi thông báo (`on_task_start` và `on_task_stop` mỗi cái có ngân sách riêng). Một contributor chậm sẽ tiêu tốn hết ngân sách đó. Các contributor phía sau nó sau đó được ghi log là `... skipped for task <id>; the 3.0s notification budget was spent`. Hãy chuyển công việc chậm ra khỏi hook, ví dụ đưa vào một hàng đợi được rút bởi một service.
+
+### `Extension <use>: on_task_stop failed for task <id>`
+
+Hook đã ném lỗi. Kết quả của run không bị ảnh hưởng, và contributor tiếp theo vẫn chạy.
+
+### Lifecycle hook không bao giờ kích hoạt bên ngoài Gateway
+
+Dưới LangGraph Server, `langgraph dev`, hoặc một lời gọi harness trực tiếp không có `run_id`, thông báo vòng đời tác vụ bị bỏ qua.
+
+### `No running loop registered for extension observations; ... dropped`
+
+Một quan sát system-model hoặc compaction đã tới khi không có vòng lặp thông báo Gateway nào đang chạy, ví dụ trong harness nhúng hoặc trong lúc tắt máy. Quan sát đó bị bỏ qua.
+
+### `Extension <use>: on_agent_assembled failed for AgentAssemblyDescriptor`
+
+Assembly observer của bạn đã ném lỗi. Nó chạy đồng bộ trong quá trình xây dựng agent; hãy giữ nó nhẹ và không ném lỗi.
+
+## Plugin và tài nguyên trình duyệt
+
+Một lỗi kiểm tra hợp lệ bên trong `registry.plugin(...)` sẽ ném ngoại lệ, nên nó nổi lên dưới dạng `install() failed: <message>` cho extension đó, và extension đó sẽ nạp mà không có bất kỳ đóng góp nào của nó.
+
+| Thông báo sau `install() failed:`                                             | Nguyên nhân và cách khắc phục                                                                          |
+| ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `[Errno 2] No such file or directory: '<path>'`                               | Manifest, hoặc một tệp nó liệt kê, không có trong gói đã cài. Kiểm tra xem wheel có bao gồm nó không; với cài đặt từ index hoặc Git, hãy kiểm tra bên trong wheel đã build chứ không phải cây mã nguồn |
+| `Unsupported browser asset manifest; expected schema_version 1`               | Manifest phải là một object có chính xác `schema_version: 1`, `entry`, và `files`                      |
+| `Duplicate browser manifest key`                                              | Một khóa xuất hiện hai lần trong `ui_manifest.json`                                                    |
+| `Browser manifest must list unique asset paths`                               | `files` rỗng, có hơn 256 mục, lặp đường dẫn, hoặc chứa đường dẫn không hợp lệ                          |
+| `Browser manifest entry must be a listed JavaScript module`                   | `entry` thiếu trong `files` hoặc không kết thúc bằng `.js` hoặc `.mjs`                                 |
+| `Invalid browser asset path`                                                  | Đường dẫn chứa `..`, đoạn dấu chấm hoặc dotfile, đoạn rỗng, hoặc ký tự ngoài `A-Z a-z 0-9 _ - .`       |
+| `Unsupported browser asset file type`                                         | Phần mở rộng của tệp liệt kê không thuộc kiểu được chấp nhận. HTML không bao giờ được phục vụ          |
+| `Browser assets must not contain symlinks` / `Browser asset root must not be a symlink` | Thay thế các liên kết bằng tệp thật                                                          |
+| `Browser asset size limit exceeded`                                           | Vượt quá 64 KiB cho manifest, 4 MiB cho một tệp, hoặc 16 MiB tổng cộng                                 |
+| `Browser code must be nonempty and at most 512 KiB`                           | Một `BrowserModule` nội tuyến bị rỗng hoặc quá lớn; hãy chuyển sang `BrowserAssets`                    |
+| `Unsupported browser transport`                                               | `frontend` không phải `BrowserModule` hay `BrowserAssets`                                              |
+
+Các tệp của plugin được chụp snapshot khi Gateway khởi động. Sau khi sửa chúng, hãy nâng cấp extension và khởi động lại Gateway. Trình duyệt có thể giữ mã đã cache từ revision cũ cho đến khi trang được tải lại.
+
+### Một route cho người dùng không đọc được bằng chứng run
+
+`resolve_run_evidence_reader(request)` ném `PermissionError("run evidence requires an authenticated user with runs:read")` khi caller chưa xác thực hoặc thiếu `runs:read`; hãy trả về 403. `require_run_evidence_reader(request)` ném `NotImplementedError("request-scoped run evidence is unavailable")` trên host không có bằng chứng theo phạm vi request; hãy trả về 503. Xem [Bằng chứng Run](/docs/harness/extensions/run-evidence).
+
+## Dịch vụ và route
+
+| Dòng log sau `Extension <use>:`                                                            | Nguyên nhân và cách khắc phục                                                                                  |
+| ------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------- |
+| `service start() failed; continuing without it: <error>`                                    | `start()` đã ném lỗi. Dịch vụ không chạy; các route phụ thuộc vào nó nên báo điều đó (ví dụ đi kèm trả về 503) |
+| `service stop() timed out after 30.0s; continuing shutdown`                                 | `stop()` mất nhiều thời gian hơn ngân sách 30 giây của nó                                                      |
+| `service stop() failed; continuing shutdown: <error>`                                       | `stop()` ném lỗi; quá trình tắt máy vẫn tiếp tục                                                               |
+| `router path <path> is already served by host; this router was not mounted`                 | Một route của host đã xử lý đường dẫn và phương thức đó. Toàn bộ router bị bỏ qua. Hãy dùng tiền tố riêng, như `/api/<extension>/...` |
+| `router path <path> is already served by <other use>; this router was not mounted`          | Một extension khác, nạp trước đó, đã sở hữu đường dẫn này                                                     |
+| `router could not be mounted; continuing without it: contributed WebSocket routes are not supported ...` | Các WebSocket route chưa được chấp nhận                                                           |
+| `router could not be mounted; continuing without it: contributed router lifecycle hooks are not supported; register an ExtensionService instead` | Xóa `on_startup`/`on_shutdown` hoặc `lifespan` khỏi router                  |
+| `router could not be mounted; continuing without it: contributed router contains a Starlette Mount ...` | Mount không được hỗ trợ; hãy khai báo trực tiếp các route                                              |
+| `router could not be mounted; continuing without it: contributed route <path> can enter a host public namespace` (hoặc `a host-reserved exact path`) | Đường dẫn có thể chạm tới đường dẫn miễn xác thực hoặc miễn CSRF của host. Hãy chọn đường dẫn khác |
+| `router could not be mounted; continuing without it: contributed router exposes no routes: ...` | Router bị rỗng                                                                                              |
+
+Các route được mount thành công được ghi log ở mức INFO dưới dạng `Extension routers mounted: <use> -> <path>, ...`. Các route đóng góp luôn nằm sau lớp xác thực của Gateway; mã 401 từ chúng nghĩa là request chưa xác thực, không phải route bị thiếu.

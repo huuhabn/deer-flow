@@ -1,0 +1,93 @@
+---
+title: Sử dụng Workspace
+description: Workspace của DeerFlow App là giao diện trên trình duyệt cho phép hội thoại nhiều lượt với agent, theo dõi tiến độ tác vụ, xem các artifact và quản lý tệp.
+---
+
+import { Callout } from "nextra/components";
+
+# Sử dụng Workspace
+
+Workspace của DeerFlow App là giao diện trên trình duyệt cho phép hội thoại nhiều lượt với agent, theo dõi tiến độ tác vụ, xem các artifact và quản lý tệp.
+
+## Bắt đầu một cuộc hội thoại
+
+Mở ứng dụng tại `http://localhost:2026` (hoặc URL triển khai của bạn). Workspace được chia thành:
+
+- **Thanh bên (Sidebar)** (bên trái): danh sách thread, nút tạo thread mới và điều hướng tới mục agent và cài đặt.
+- **Khu vực hội thoại** (ở giữa): lịch sử tin nhắn của thread đang mở.
+- **Thanh nhập liệu** (ở dưới): ô nhập văn bản, bộ chọn skill, bộ chọn model và các nút đính kèm tệp.
+
+Để bắt đầu một thread mới, nhấp vào **New Thread** trên thanh bên hoặc dùng phím tắt. Mỗi thread hoàn toàn độc lập — nó có lịch sử hội thoại, artifact và trạng thái riêng.
+
+## Chọn model
+
+Dùng bộ chọn model trên thanh nhập liệu để chọn model đã cấu hình mà bạn muốn dùng cho request hiện tại. Các model hiển thị ở đây tương ứng với các mục trong `models:` của tệp `config.yaml`.
+
+Model được chọn chỉ áp dụng cho tin nhắn tiếp theo. Bạn có thể chuyển đổi model giữa các tin nhắn trong cùng một thread.
+
+Nếu một model hỗ trợ **thinking mode**, một nút bật/tắt sẽ xuất hiện bên cạnh bộ chọn model. Khi chế độ thinking được bật, các bước suy luận nội bộ của agent sẽ được hiển thị trực tiếp trong phần phản hồi.
+
+## Chọn skill
+
+Nhấp vào nút **Skills** trên thanh nhập liệu để mở bộ chọn skill. Các skill đang được bật sẽ được liệt kê tại đây. Việc chọn một skill sẽ yêu cầu agent áp dụng quy trình và hướng dẫn của skill đó cho tin nhắn hiện tại.
+
+<Callout type="tip">
+  Skill hữu ích nhất khi bạn muốn agent tuân theo một phương pháp cụ thể, chẳng
+  hạn như phương pháp nghiên cứu chuyên sâu hoặc phân tích dữ liệu có cấu trúc.
+  Đối với các câu hỏi thông thường, bạn thường không cần chọn skill.
+</Callout>
+
+## Chế độ lập kế hoạch (Plan mode)
+
+Bật **Plan Mode** trên thanh nhập liệu để kích hoạt middleware danh sách việc cần làm (todo list). Trong chế độ lập kế hoạch, agent sẽ tạo và duy trì một danh sách tác vụ trực quan khi xử lý mục tiêu phức tạp gồm nhiều bước. Mỗi tác vụ hiển thị trạng thái của nó (`pending`, `in_progress`, `completed`, `blocked` hoặc `waiting`).
+
+Plan mode hữu ích nhất cho các tác vụ phức tạp có từ 3 bước riêng biệt trở lên.
+
+## Tải tệp lên
+
+Nhấp vào biểu tượng đính kèm trên thanh nhập liệu để tải tệp lên. Các định dạng tệp được hỗ trợ bao gồm PDF, tệp văn bản, bảng tính và hình ảnh.
+
+Các tệp tải lên được lưu trong thư mục làm việc của thread (`/mnt/user-data/uploads/`) và agent có thể truy cập chúng trong suốt cuộc hội thoại. Tệp PDF được tự động chuyển đổi sang Markdown để model hiểu tốt hơn (trình chuyển đổi có thể được cấu hình qua `uploads.pdf_converter` trong `config.yaml`).
+
+## Xem artifact
+
+Khi agent tạo ra các tệp đầu ra (báo cáo, biểu đồ, mã nguồn, v.v.), chúng sẽ xuất hiện trong bảng **Artifacts**. Mỗi artifact hiển thị phần xem trước (đối với các định dạng được hỗ trợ) và liên kết tải xuống.
+
+Artifact được theo dõi trong trạng thái của thread và vẫn được giữ nguyên khi tải lại trang.
+
+## Hiểu luồng tin nhắn (message stream)
+
+Mỗi phản hồi của agent trong cuộc hội thoại có thể chứa:
+
+- **Text**: câu trả lời trực tiếp của agent.
+- **Thinking** (nếu bật thinking mode): quá trình suy luận nội bộ của model, hiển thị trong một khối có thể thu gọn.
+- **Tool calls**: bản ghi về những công cụ nào đã được gọi và với tham số nào.
+- **Tool results**: kết quả đầu ra do từng công cụ trả về.
+- **Subagent output**: nếu agent ủy thác một tác vụ, tiến trình của subagent sẽ hiển thị trực tiếp ngay trong luồng.
+
+Các bước gọi công cụ và suy nghĩ được thu gọn theo mặc định. Nhấp vào để mở rộng chúng.
+
+## Hiểu mức sử dụng token
+
+Nếu tính năng hiển thị mức sử dụng token được bật, DeerFlow sẽ hiển thị một tổng số cấp cuộc hội thoại ở phần đầu trang (header) và các bản tóm tắt theo từng lượt hoặc debug tùy chọn trong danh sách tin nhắn.
+
+- **Tổng ở header**: tổng số cấp thread được lưu trữ bền vững từ backend. Trong khi lượt chạy hiện tại vẫn đang stream, header cũng có thể bao gồm lượng token đang xử lý (in-flight) hiển thị cho phản hồi chưa hoàn tất đó.
+- **Mức sử dụng theo lượt / debug**: mức sử dụng được tính từ các tin nhắn của assistant hiện đang hiển thị trong khung nhìn hội thoại.
+
+Điều này có nghĩa là tổng ở header và tổng các lượt đang hiển thị **không** nhất thiết phải cộng lại khớp nhau hoàn toàn. Header là sổ cái của cả thread; phần hiển thị theo lượt là bản kết xuất của những tin nhắn bạn hiện có thể nhìn thấy.
+
+Các tổng số này cũng có thể khác với trang thanh toán của nhà cung cấp. Các nguyên nhân phổ biến bao gồm việc thử lại (retries), các request thất bại, token đầu vào được cache, token suy luận (reasoning tokens), quy tắc tính phí riêng của nhà cung cấp và các lời gọi nội bộ không xuất hiện dưới dạng tin nhắn chat thông thường.
+
+## Chuyển đổi agent
+
+Nếu bạn đã tạo các custom agent, hãy dùng bộ chọn **Agent** trên thanh nhập liệu để chuyển sang một agent khác. Agent được chọn sẽ được giữ nguyên trong suốt thời gian tồn tại của thread.
+
+Các custom agent có thể có model, skill, bộ công cụ và system prompt khác nhau. Xem [Agent và Thread](/docs/application/agents-and-threads) để biết cách tạo và quản lý custom agent.
+
+<Cards num={2}>
+  <Cards.Card
+    title="Agent và Thread"
+    href="/docs/application/agents-and-threads"
+  />
+  <Cards.Card title="Cấu hình" href="/docs/application/configuration" />
+</Cards>

@@ -1,0 +1,258 @@
+---
+title: Dịch vụ và Route
+description: Cách một extension chạy mã suốt vòng đời của Gateway và phục vụ HTTP API riêng. Bao gồm thứ tự khởi động và dừng dịch vụ, các phụ thuộc mà dịch vụ nhận được, hành vi khi lỗi và timeout, cách router đóng góp được xác thực và mount, xác thực và CSRF, và nhận diện caller.
+---
+
+import { Callout } from "nextra/components";
+
+# Dịch vụ và Route
+
+Một **dịch vụ (service)** là đối tượng được Gateway khởi chạy ngay khi tầng lưu trữ bền vững sẵn sàng và dừng lại khi tắt máy. Một **router** là một FastAPI `APIRouter` mà Gateway mount cạnh API của chính nó. Chúng là hai đóng góp tách biệt, nhưng hầu hết extension phục vụ HTTP đều cần cả hai: router khai báo các đường dẫn, còn dịch vụ nắm giữ những gì các đường dẫn đó đọc lúc chạy.
+
+Cả hai đều có phạm vi app. Chúng tồn tại một lần cho mỗi tiến trình Gateway, không phải một lần cho mỗi run. Đối với hành vi theo từng run, xem [Đóng góp Middleware](/docs/harness/extensions/middleware).
+
+## Dịch vụ (Services)
+
+### Contract
+
+```python
+from deerflow_extension_api import ExtensionRuntimeDeps
+
+
+class MyService:
+    async def start(self, deps: ExtensionRuntimeDeps) -> None: ...
+
+    async def stop(self) -> None: ...
+
+
+def install(registry, config):
+    registry.service(MyService())
+```
+
+Cả hai phương thức đều là async và đều có cài đặt mặc định trong protocol, nên một dịch vụ có thể chỉ triển khai phương thức mà nó cần.
+
+### Những gì start() nhận được
+
+Mỗi dịch vụ nhận cùng một snapshot `ExtensionRuntimeDeps`:
+
+| Trường                | Kiểu                                     | Ý nghĩa                                                                                                   |
+| --------------------- | ---------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| `app_store`           | `ExtensionData`                          | Kho lưu trữ định kiểu phạm vi app, cùng đối tượng mà middleware contributor và lifecycle hook nhận làm `app_store` |
+| `policy`              | `HostPolicySnapshot`                     | Các giới hạn host thực thi: thiết lập ngân sách token (chỉ điền khi `token_budget.enabled`) và `max_subagents_per_run` từ `subagents.max_total_per_run` |
+| `session_factory`     | SQLAlchemy `async_sessionmaker` hoặc `None` | Session factory cơ sở dữ liệu của Gateway. Là `None` khi `database.backend` là `memory`                  |
+| `run_evidence_reader` | `RunEvidenceReader` hoặc `None`          | Góc nhìn chỉ-đọc về các run và sự kiện đã lưu của mọi người dùng. Route handler dùng reader theo phạm vi caller thay thế. Xem [Bằng chứng Run](/docs/harness/extensions/run-evidence) |
+
+`session_factory` là kết nối cơ sở dữ liệu của chính host, không phải kết nối được sandbox. Một dịch vụ dùng nó có thể đọc và ghi mọi bảng của host. Nếu extension của bạn giữ các bảng riêng, hãy khai báo `table_prefix` trong bản ghi `plugins:` của nó để `alembic revision --autogenerate` bỏ qua chúng.
+
+### Khi nào dịch vụ khởi động và dừng
+
+Các dịch vụ khởi động trong lúc Gateway khởi động theo thứ tự đăng ký, tức là theo danh sách `plugins:` và, trong một extension, theo thứ tự gọi `registry.service()`. Vị trí trong chuỗi khởi động là cố định:
+
+1. Database engine, checkpointer và store được khởi tạo.
+2. Run store và run event store được tạo, và evidence reader được gắn vào chúng.
+3. **Các dịch vụ khởi động**, từng cái một, mỗi cái được await trước khi chuyển sang cái tiếp theo.
+4. Phần còn lại của runtime đi lên: thread store, run manager, khôi phục các run bị ngắt, lease heartbeat. Chỉ sau đó Gateway mới tiếp nhận request.
+
+Quá trình tắt máy chạy theo chiều ngược lại:
+
+1. Các run và subagent đang chạy được rút hết.
+2. **Các dịch vụ dừng theo thứ tự ngược lại với thứ tự đăng ký.**
+3. Các store, checkpointer và database engine được đóng lại.
+
+Nhờ vậy dịch vụ có thể sử dụng `session_factory` và `run_evidence_reader` từ lúc `start()` đến khi `stop()` trả về, và không có run nào đang thực thi khi `stop()` được gọi.
+
+### Lỗi và timeout
+
+| Điều gì xảy ra                        | Kết quả                                                                                  |
+| ------------------------------------- | ---------------------------------------------------------------------------------------- |
+| `start()` ném lỗi                     | Ghi log `Extension <use>: service start() failed; continuing without it: ...`. Dịch vụ tiếp theo vẫn khởi động bình thường |
+| `start()` tự ném `CancelledError`     | Xử lý như mọi lỗi khác. Việc hủy thực sự của quá trình khởi động Gateway vẫn lan truyền   |
+| `start()` không bao giờ trả về        | Không có timeout cho start. Gateway sẽ chờ và khởi động không thể hoàn tất               |
+| `stop()` ném lỗi                      | Ghi log; các dịch vụ còn lại vẫn dừng                                                    |
+| `stop()` mất quá 30 giây              | Bị hủy và ghi log `service stop() timed out after 30.0s; continuing shutdown`. Mỗi dịch vụ có ngân sách 30 giây riêng |
+
+Một dịch vụ mà `start()` bị lỗi vẫn nhận `stop()` khi tắt máy, vì `start()` có thể đã cấp phát tài nguyên trước khi lỗi. Hãy viết `stop()` sao cho an toàn khi gọi trên một dịch vụ mới khởi động dở dang.
+
+<Callout type="warning">
+  Hãy thực hiện công việc chạy dài trong một background task do `start()` tạo,
+  không thực hiện trực tiếp bên trong `start()`. Một `start()` bị chặn bởi
+  lời gọi mạng chậm sẽ giữ chân quá trình khởi động Gateway suốt thời gian chờ.
+</Callout>
+
+## Router
+
+### Đăng ký một router
+
+Hãy xây dựng router **bên trong `install()`** và đăng ký ngay lập tức:
+
+```python
+def install(registry, config):
+    service = MyService()
+    registry.service(service)
+    registry.routers((build_router(service),))
+```
+
+`registry.routers()` nhận một chuỗi các đối tượng `APIRouter`. Contract gán kiểu cho chúng là `Any` để gói contract không phụ thuộc FastAPI; hãy khai báo `fastapi` trong metadata gói của riêng bạn.
+
+Router tồn tại trước khi dịch vụ khởi động và trước khi bất kỳ request nào tới, nên tập đường dẫn là cố định lúc khởi động. Các route handler truy cập trạng thái runtime thông qua đối tượng service mà chúng đóng bao (close over).
+
+### Cách router được mount
+
+Gateway mount các router đóng góp **sau mọi route của host**, nên handler của host luôn thắng khi trùng khớp. Trước khi mount từng router, nó kiểm tra mọi route. Một router có bất kỳ route nào bị từ chối sẽ bị từ chối **toàn bộ**; các router khác, kể cả router khác từ cùng extension, vẫn được mount.
+
+| Bị từ chối                                                                  | Người vận hành thấy                                                                            |
+| --------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| Một WebSocket route                                                         | `contributed WebSocket routes are not supported until the host can apply authentication and Origin checks` |
+| Một Starlette `Mount`                                                       | `contributed router contains a Starlette Mount, which FastAPI.include_router() ignores`        |
+| Các hook `on_startup` / `on_shutdown` hoặc `lifespan` tùy chỉnh trên router | `contributed router lifecycle hooks are not supported; register an ExtensionService instead`   |
+| Đường dẫn có thể chạm tới không gian tên công khai của host: `/health`, `/docs`, `/redoc`, `/openapi.json`, `/api/v1/auth/oauth/`, `/api/v1/auth/callback/`, `/api/webhooks/` | `contributed route <path> can enter a host public namespace` |
+| Đường dẫn có thể chạm tới auth endpoint của host bỏ qua xác thực hoặc CSRF, như `/api/v1/auth/register`, hoặc phương thức thay đổi trạng thái trên `/api/v1/auth/me` | `contributed route <path> can enter a host-reserved exact path` |
+| Đường dẫn và phương thức đã được phục vụ bởi host hoặc extension trước đó   | `router path <path> is already served by <host or entry point>; this router was not mounted`   |
+
+Mỗi thông báo được ghi là lỗi với tiền tố `Extension <use>:`. Khi mount thành công, Gateway ghi log `Extension routers mounted: <use> -> <path>; ...`.
+
+Kiểm tra che khuất (shadow check) mang tính thận trọng. Nó chỉ từ chối một route khi một route trước đó **chắc chắn** bao phủ nó cho cùng phương thức: đường dẫn giống hệt, hoặc các đoạn tham số có bộ chuyển đổi khớp mọi giá trị mà route mới có thể nhận. Một mẫu mà nó không thể chứng minh theo hướng nào sẽ được phép. Do đó một catch-all như `/api/{name}` vẫn được mount, nhưng nó chỉ nhận các request mà không có route nào của host khớp. Hãy đặt tiền tố cho đường dẫn của bạn bằng không gian tên bạn sở hữu, chẳng hạn `/api/<extension-name>/`.
+
+### Xác thực và CSRF
+
+Các route đóng góp nằm sau cùng middleware với API của host, và không thể từ chối tham gia:
+
+- **Xác thực.** Một request chưa xác thực nhận `401` trước khi handler của bạn chạy. Personal access token (PAT) không thể truy cập các route đóng góp: ngay cả PAT hợp lệ cũng nhận `403 {"detail": "PAT credentials are not permitted on this route"}` từ host trước khi handler của bạn chạy.
+- **CSRF.** Một `POST`, `PUT`, `PATCH` hoặc `DELETE` từ phiên trình duyệt phải mang giá trị cookie `csrf_token` trong header `X-CSRF-Token`, như frontend DeerFlow vẫn làm. Thiếu nó, request nhận `403` trước khi handler của bạn chạy. Header Bearer bỏ qua kiểm tra CSRF, nhưng không cấp quyền truy cập PAT vào các route đóng góp.
+
+Khi Gateway chạy với `DEER_FLOW_AUTH_DISABLED=1`, một công tắc phát triển cục bộ bị bỏ qua khi `DEER_FLOW_ENV` hoặc `ENVIRONMENT` là `prod` hoặc `production`, mọi request chạy dưới danh nghĩa người dùng admin tổng hợp và không kiểm tra nào được áp dụng.
+
+### Nhận diện caller
+
+Handler không bao giờ nhìn thấy đối tượng auth của host. Thay vào đó, `deerflow_extension_api` cung cấp một bản chiếu:
+
+```python
+@dataclass(frozen=True)
+class ExtensionPrincipal:
+    user_id: str
+    is_admin: bool = False
+    is_internal: bool = False
+    roles: tuple[str, ...] = ()
+```
+
+| Helper                       | Trả về                                                                                     |
+| ---------------------------- | ------------------------------------------------------------------------------------------ |
+| `resolve_principal(request)` | `ExtensionPrincipal` của caller, hoặc `None` khi host không thể xác định                   |
+| `require_admin(request)`     | Principal nếu là admin. Ngược lại ném `PermissionError`, kể cả khi danh tính không rõ      |
+
+`roles` giữ vai trò hệ thống đơn lẻ của caller, chẳng hạn `("admin",)` hoặc `("user",)`. `is_internal` là `true` đối với các request mà chính các thành phần của Gateway gửi bằng token dịch vụ nội bộ, như cầu nối kênh IM; các caller đó mang vai trò `internal` và không phải admin. Request PAT bị từ chối trước khi handler của route đóng góp chạy, nên các helper này không nhận PAT principal tại đây.
+
+Cả hai helper đều đồng bộ, nên chúng hoạt động trong cả handler sync và async. Chúng độc lập với framework, nên hãy tự ánh xạ kết quả của chúng sang mã trạng thái HTTP: `None` sang `401`, `PermissionError` sang `403`.
+
+### Đọc bằng chứng run trong một route
+
+Đừng phục vụ dữ liệu từ `run_evidence_reader` của dịch vụ trong một route: nó nhìn thấy mọi người dùng. Hãy gọi `require_run_evidence_reader(request)` thay thế. Host trả về một reader giới hạn phạm vi cho caller đã xác thực, miễn là họ có quyền `runs:read`. Ánh xạ `PermissionError` sang `403` và `NotImplementedError` sang `503`. [Bằng chứng Run](/docs/harness/extensions/run-evidence) trình bày đầy đủ quy tắc và một route hoàn chỉnh.
+
+## Ví dụ: một API trạng thái
+
+Extension này phục vụ hai route. `GET /api/ext-status/me` mở cho mọi người dùng đã đăng nhập. `POST /api/ext-status/reset` yêu cầu admin. Cả hai trả về `503` cho đến khi dịch vụ khởi động xong.
+
+```python filename="deerflow_extension_status/__init__.py"
+"""Expose a small status API backed by a Gateway-lifetime service."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Any
+
+from deerflow_extension_api import (
+    ExtensionPrincipal,
+    ExtensionRegistry,
+    ExtensionRuntimeDeps,
+    extension,
+    require_admin,
+    resolve_principal,
+)
+from fastapi import APIRouter, Depends, HTTPException, Request
+
+
+class StatusService:
+    def __init__(self) -> None:
+        self._deps: ExtensionRuntimeDeps | None = None
+        self.resets = 0
+
+    async def start(self, deps: ExtensionRuntimeDeps) -> None:
+        self._deps = deps
+
+    async def stop(self) -> None:
+        self._deps = None
+
+    def require_running(self) -> ExtensionRuntimeDeps:
+        if self._deps is None:
+            raise HTTPException(status_code=503, detail="status extension is not running")
+        return self._deps
+
+
+def caller(request: Request) -> ExtensionPrincipal:
+    principal = resolve_principal(request)
+    if principal is None:
+        raise HTTPException(status_code=401, detail="unknown caller")
+    return principal
+
+
+def admin(request: Request) -> ExtensionPrincipal:
+    try:
+        return require_admin(request)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+
+def build_router(service: StatusService) -> APIRouter:
+    router = APIRouter(prefix="/api/ext-status", tags=["ext-status"])
+
+    @router.get("/me")
+    async def me(
+        principal: ExtensionPrincipal = Depends(caller),
+        deps: ExtensionRuntimeDeps = Depends(service.require_running),
+    ) -> dict[str, Any]:
+        return {
+            "user_id": principal.user_id,
+            "is_admin": principal.is_admin,
+            "database": deps.session_factory is not None,
+            "evidence": deps.run_evidence_reader is not None,
+        }
+
+    @router.post("/reset")
+    async def reset(
+        principal: ExtensionPrincipal = Depends(admin),
+        deps: ExtensionRuntimeDeps = Depends(service.require_running),
+    ) -> dict[str, int]:
+        service.resets += 1
+        return {"resets": service.resets}
+
+    return router
+
+
+@extension(api="0.2.0", name="status")
+def install(registry: ExtensionRegistry, config: Mapping[str, Any]) -> None:
+    service = StatusService()
+    registry.service(service)
+    registry.routers((build_router(service),))
+```
+
+Lớp bảo vệ `503` không phải mã thừa. Nếu `start()` thất bại, Gateway vẫn khởi động không có dịch vụ đó, nhưng router vẫn được mount. Khi đó các route trả về `503` thay vì lỗi vì thiếu trạng thái.
+
+Đối với Gateway dùng backend cơ sở dữ liệu memory, các route trả về:
+
+| Request                                                | Phản hồi                                                                 |
+| ------------------------------------------------------ | ------------------------------------------------------------------------ |
+| `GET /me`, không có phiên                              | `401 {"detail": {"code": "not_authenticated", ...}}` từ host             |
+| `POST /reset`, đã đăng nhập, thiếu `X-CSRF-Token`      | `403 {"detail": "CSRF token missing. Include X-CSRF-Token header."}` từ host |
+| `GET /me`, đã đăng nhập là người dùng thường           | `200 {"user_id": "...", "is_admin": false, "database": false, "evidence": true}` |
+| `POST /reset`, người dùng thường                       | `403 {"detail": "this endpoint requires an administrator account"}`       |
+| `GET /me` hoặc `POST /reset`, personal access token    | `403 {"detail": "PAT credentials are not permitted on this route"}` từ host |
+| `POST /reset`, phiên admin có header CSRF              | `200 {"resets": 1}`                                                      |
+
+## Lỗi thường gặp
+
+- **Mở tài nguyên trong `install()`.** `install()` chạy trong lúc Gateway xây dựng ứng dụng, trước khi cơ sở dữ liệu tồn tại. Hãy dựng router ở đó, nhưng mở kết nối và khởi chạy tác vụ trong `start()`.
+- **Dùng lifespan hook trên router.** Chúng bị từ chối. Bất kỳ thứ gì có vòng đời đều thuộc về một service.
+- **Đường dẫn chung chung.** Bất kỳ đường dẫn nào dưới không gian tên của host đều bị từ chối, và đường dẫn do extension khác đăng ký trước sẽ thắng. Hãy dùng tiền tố bạn sở hữu.
+- **Coi `resolve_principal` là xác thực.** Host đã từ chối các request chưa xác thực trước đó. Hãy dùng principal để phân quyền bên trong các route của bạn, và fail closed khi nó là `None`.
+- **Giả định admin từ token.** Personal access token không bao giờ cấp quyền admin qua `require_admin`, theo thiết kế.
+- **Trả dữ liệu của service reader từ một route.** Service reader mang tính toàn cục. Các route phải dùng request reader theo phạm vi caller.

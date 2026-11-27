@@ -1,0 +1,172 @@
+---
+title: Hướng dẫn tích hợp
+description: DeerFlow Harness không chỉ là một ứng dụng độc lập. Nó là một thư viện Python mà bạn có thể import và sử dụng bên trong backend, máy chủ API, hệ thống tự động hóa hoặc bộ điều phối đa agent của riêng mình.
+---
+
+import { Callout } from "nextra/components";
+
+# Hướng dẫn tích hợp
+
+<Callout type="info" emoji="🔌">
+  DeerFlow Harness có thể được nhúng vào bất kỳ ứng dụng Python nào. Hướng dẫn
+  này trình bày các mô hình tích hợp để sử dụng DeerFlow như một thư viện bên
+  trong hệ thống của riêng bạn.
+</Callout>
+
+DeerFlow Harness không chỉ là một ứng dụng độc lập. Nó là một thư viện Python mà bạn có thể import và sử dụng bên trong backend, máy chủ API, hệ thống tự động hóa hoặc bộ điều phối đa agent của riêng mình.
+
+## Nhúng DeerFlowClient
+
+Điểm tích hợp chính là `DeerFlowClient`. Nó bao bọc LangGraph runtime và cung cấp một API gọn gàng để gửi tin nhắn và stream phản hồi từ bất kỳ ứng dụng Python nào.
+
+```python
+from deerflow.client import DeerFlowClient
+
+# The client loads configuration on construction (reads config.yaml
+# or DEER_FLOW_CONFIG_PATH)
+client = DeerFlowClient()
+```
+
+Client này an toàn với đa luồng (thread-safe) và được thiết kế để khởi tạo một lần rồi tái sử dụng qua các request.
+
+## Streaming
+
+Mô hình tích hợp được khuyến nghị là streaming. `stream()` là một sync generator nên không yêu cầu asyncio — nó cho bạn quyền truy cập theo thời gian thực vào từng token và sự kiện khi agent tạo ra chúng:
+
+Các tool artifact có thể chứa các đối tượng Python gốc. `default=str` biểu diễn các đối tượng không thể tuần tự hóa thành JSON dưới dạng chuỗi để các sự kiện này không làm gián đoạn luồng stream.
+
+```python
+import json
+
+def run_agent(thread_id: str, user_message: str):
+    for event in client.stream(
+        message=user_message,
+        thread_id=thread_id,
+        model_name="gpt-4o",
+        subagent_enabled=True,
+    ):
+        # `stream()` yields `StreamEvent` dataclasses, not strings. Serialise each
+        # one before it goes over the wire: Starlette calls `.encode()` on any
+        # chunk that is not already `str` / `bytes`, so yielding the dataclass
+        # raises `AttributeError` on the very first event.
+        yield f"event: {event.type}\ndata: {json.dumps(event.data, default=str)}\n\n"
+
+# In a FastAPI handler:
+# from fastapi.responses import StreamingResponse
+# return StreamingResponse(run_agent(thread_id, message), media_type="text/event-stream")
+```
+
+## Gọi không streaming
+
+Dành cho xử lý hàng loạt hoặc khi bạn chỉ cần kết quả cuối cùng:
+
+```python
+def run_agent_sync(thread_id: str, user_message: str) -> str:
+    result = client.chat(
+        message=user_message,
+        thread_id=thread_id,
+    )
+    return result
+```
+
+## Quản lý thread
+
+Thread đại diện cho các cuộc hội thoại bền vững. Hãy sử dụng các thread ID duy nhất để cô lập các phiên người dùng khác nhau:
+
+```python
+import uuid
+
+# New conversation
+thread_id = str(uuid.uuid4())
+
+# Continuing an existing conversation (same thread_id)
+# The agent will see the full history if a checkpointer is configured
+client.chat(message="Follow up question", thread_id=existing_thread_id)
+```
+
+## Cấu hình riêng cho từng agent
+
+Xây dựng các agent chuyên biệt theo lĩnh vực bằng cách tạo các cấu hình agent có đặt tên và truyền `agent_name` khi khởi tạo client:
+
+```python
+# agents/research-assistant/config.yaml must exist with skills and tool config
+
+research_client = DeerFlowClient(agent_name="research-assistant")
+
+result = research_client.chat(
+    message=user_message,
+    thread_id=thread_id,
+    model_name="gpt-4o",
+)
+```
+
+## Tích hợp với FastAPI
+
+Bản thân DeerFlow Gateway là một ứng dụng FastAPI. Bạn có thể gắn (mount) nó như một ứng dụng con hoặc router:
+
+```python
+from fastapi import FastAPI
+
+app = FastAPI()
+
+# Mount the DeerFlow gateway router
+from app.gateway.app import app as gateway_app
+app.mount("/deerflow", gateway_app)
+```
+
+Hoặc sử dụng trực tiếp `DeerFlowClient` trong các route FastAPI của riêng bạn với streaming:
+
+```python
+import json
+
+from fastapi import FastAPI
+from fastapi.responses import StreamingResponse
+from deerflow.client import DeerFlowClient
+
+app = FastAPI()
+client = DeerFlowClient()
+
+@app.post("/chat/{thread_id}")
+async def chat(thread_id: str, body: dict):
+    def generate():
+        for event in client.stream(message=body["message"], thread_id=thread_id):
+            # Serialise the `StreamEvent` dataclass; a raw f-string of the object
+            # would ship its `repr()`, which no SSE client can parse.
+            yield f"event: {event.type}\ndata: {json.dumps(event.data, default=str)}\n\n"
+    return StreamingResponse(generate(), media_type="text/event-stream")
+```
+
+## Tích hợp với LangGraph
+
+DeerFlow Harness được xây dựng trên LangGraph. Lead Agent là một đồ thị LangGraph tiêu chuẩn. Bạn có thể kết hợp nó với các node và đồ thị LangGraph của riêng mình:
+
+```python
+from deerflow.agents.lead_agent.agent import make_lead_agent
+from langgraph.graph import StateGraph
+
+# Access the underlying LangGraph agent factory
+agent = make_lead_agent(config)
+```
+
+## Cấu hình ở chế độ nhúng
+
+Khi nhúng vào một ứng dụng khác, hãy đặt đường dẫn cấu hình một cách tường minh để tránh nhập nhằng:
+
+```python
+import os
+os.environ["DEER_FLOW_CONFIG_PATH"] = "/path/to/my-deerflow-config.yaml"
+
+from deerflow.client import DeerFlowClient
+client = DeerFlowClient()
+```
+
+Hãy thiết lập `DEER_FLOW_CONFIG_PATH` trước khi khởi tạo client và giữ nguyên giá trị đó cho các lần gọi tiếp theo, vì cấu hình sẽ được phân giải lại khi client chạy.
+
+## Tích hợp MCP server
+
+DeerFlow có thể cung cấp agent của mình dưới dạng một MCP server, cho phép các hệ thống tương thích MCP khác gọi nó như một công cụ. Hãy tham khảo repository DeerFlow để xem các ví dụ tích hợp MCP server.
+
+<Cards num={2}>
+  <Cards.Card title="Tùy biến" href="/docs/harness/customization" />
+  <Cards.Card title="Cấu hình" href="/docs/harness/configuration" />
+</Cards>

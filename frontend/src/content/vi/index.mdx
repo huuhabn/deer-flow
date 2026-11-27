@@ -1,0 +1,95 @@
+---
+title: Tài liệu DeerFlow
+description: Tìm hiểu DeerFlow, xây dựng với Harness và triển khai Ứng dụng.
+---
+
+# Tài liệu DeerFlow
+
+DeerFlow là một framework để xây dựng và vận hành các hệ thống agent. Nó cung cấp một runtime harness để kết hợp các agent với bộ nhớ, công cụ, kỹ năng, sandbox và subagent, đồng thời cung cấp lớp ứng dụng giúp biến những khả năng đó thành trải nghiệm sản phẩm hoàn chỉnh.
+
+Bộ tài liệu này được tổ chức xoay quanh hai phần đó:
+
+- **DeerFlow Harness**: lớp SDK và runtime cốt lõi để xây dựng hệ thống agent của riêng bạn.
+- **Ứng dụng DeerFlow (DeerFlow App)**: ứng dụng tham chiếu được xây dựng trên nền tảng Harness phục vụ triển khai, vận hành và quy trình làm việc cho người dùng cuối.
+
+Nếu bạn muốn hiểu cách DeerFlow hoạt động, hãy bắt đầu với phần Giới thiệu. Nếu bạn muốn xây dựng trên runtime cốt lõi, hãy xem tài liệu Harness. Nếu bạn muốn triển khai và sử dụng DeerFlow như một ứng dụng hoàn chỉnh, hãy xem tài liệu Ứng dụng.
+
+## Bắt đầu tại đây
+
+### Nếu bạn mới làm quen với DeerFlow
+
+Hãy bắt đầu với phần tổng quan khái niệm trước.
+
+- [Giới thiệu](./docs/introduction/why-deerflow)
+- [Tại sao chọn DeerFlow](./docs/introduction/why-deerflow)
+- [Harness và Ứng dụng](./docs/introduction/harness-vs-app)
+
+### Nếu bạn muốn xây dựng với DeerFlow
+
+Hãy bắt đầu với phần Harness. Lộ trình này dành cho các nhóm muốn tích hợp năng lực của DeerFlow vào hệ thống của riêng mình hoặc xây dựng sản phẩm agent tùy chỉnh trên runtime của DeerFlow.
+
+- [DeerFlow Harness](./docs/harness)
+- [Bắt đầu nhanh](./docs/harness/quick-start)
+- [Cấu hình](./docs/harness/configuration)
+- [Tùy biến](./docs/harness/customization)
+
+### Nếu bạn muốn triển khai và sử dụng DeerFlow
+
+Hãy bắt đầu với phần Ứng dụng. Lộ trình này dành cho các nhóm muốn chạy DeerFlow như một ứng dụng hoàn chỉnh và tìm hiểu cách cấu hình, vận hành cũng như sử dụng trong thực tế.
+
+- [Ứng dụng DeerFlow](./docs/application)
+- [Bắt đầu nhanh](./docs/application/quick-start)
+- [Hướng dẫn triển khai](./docs/application/deployment-guide)
+- [Sử dụng Workspace](./docs/application/workspace-usage)
+
+## Cấu trúc tài liệu
+
+### Giới thiệu
+
+Phần Giới thiệu giúp bạn xây dựng tư duy tổng thể đúng đắn trước khi đi vào chi tiết triển khai.
+
+- **What is DeerFlow** giải thích DeerFlow là gì và những vấn đề mà nó được thiết kế để giải quyết.
+- **Tại sao chọn DeerFlow** giải thích động lực đằng sau dự án.
+- **Khái niệm cốt lõi** giới thiệu các khái niệm xuất hiện xuyên suốt bộ tài liệu.
+- **Harness và Ứng dụng** giải thích mối quan hệ giữa lớp runtime và lớp ứng dụng.
+
+### DeerFlow Harness
+
+Phần Harness là trọng tâm của tài liệu kỹ thuật, được viết cho các lập trình viên muốn xây dựng hệ thống riêng dựa trên DeerFlow.
+
+- **Bắt đầu nhanh** hướng dẫn cách tạo harness đầu tiên với API cốt lõi của DeerFlow.
+- **Nguyên lý thiết kế** giải thích các ý tưởng kiến trúc đằng sau Harness.
+- **Cấu hình** trình bày bề mặt cấu hình chính của SDK/runtime.
+- **Bộ nhớ (Memory)**, **Công cụ (Tools)**, **Kỹ năng (Skills)** và **Sandbox** giải thích riêng từng năng lực hệ thống chính.
+- **Tùy biến** hướng dẫn cách điều chỉnh DeerFlow theo yêu cầu sản phẩm của bạn.
+- **Hướng dẫn tích hợp** giải thích cách tích hợp Harness vào một hệ thống lớn hơn.
+
+### Ứng dụng DeerFlow
+
+Phần Ứng dụng được viết cho các nhóm muốn triển khai DeerFlow như một sản phẩm có thể sử dụng ngay.
+
+- **Bắt đầu nhanh** giúp bạn chạy ứng dụng trên máy cục bộ.
+- **Hướng dẫn triển khai** giải thích cách triển khai DeerFlow trong môi trường của riêng bạn.
+- **Cấu hình** trình bày mô hình cấu hình ở cấp độ ứng dụng.
+- **Sử dụng Workspace** giải thích các quy trình người dùng chính.
+- **Agent và Thread** giải thích cách người dùng tương tác với DeerFlow trong thực tế.
+- **Vận hành và Xử lý sự cố** đề cập đến bảo trì và sử dụng trong môi trường production.
+
+### Hướng dẫn thực hành (Tutorials)
+
+Phần Hướng dẫn thực hành dành cho việc học tập trực tiếp theo từng tác vụ cụ thể.
+
+- [Hướng dẫn thực hành](./docs/tutorials/first-conversation)
+
+### Tài liệu tham khảo (Reference)
+
+Phần Tài liệu tham khảo cung cấp tài liệu tra cứu chi tiết, bao gồm cấu hình, chế độ runtime, API và ánh xạ theo mã nguồn.
+
+- [Tài liệu tham khảo](./docs/reference/model-providers)
+
+## Chọn lộ trình phù hợp
+
+- Nếu bạn đang **đánh giá dự án**, hãy bắt đầu với [Giới thiệu](./docs/introduction/why-deerflow).
+- Nếu bạn đang **xây dựng hệ thống agent của riêng mình**, hãy bắt đầu với [DeerFlow Harness](./docs/harness).
+- Nếu bạn đang **triển khai DeerFlow cho người dùng**, hãy bắt đầu với [Ứng dụng DeerFlow](./docs/application).
+- Nếu bạn muốn **học qua thực hành**, hãy chuyển đến [Hướng dẫn thực hành](./docs/tutorials/first-conversation).

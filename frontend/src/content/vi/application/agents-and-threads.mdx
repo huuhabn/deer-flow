@@ -1,0 +1,144 @@
+---
+title: Agent và Thread
+description: DeerFlow App hỗ trợ nhiều agent có tên riêng và duy trì trạng thái hội thoại qua các phiên làm việc thông qua thread và cơ chế checkpoint.
+---
+
+import { Callout, Steps } from "nextra/components";
+
+# Agent và Thread
+
+DeerFlow App hỗ trợ nhiều agent có tên riêng và duy trì trạng thái hội thoại qua các phiên làm việc thông qua thread và cơ chế checkpoint.
+
+## Agents
+
+### Agent mặc định
+
+Agent mặc định là Lead Agent không có cấu hình tùy chỉnh. Nó nạp tất cả các skill được bật toàn cục, có quyền truy cập mọi công cụ đã cấu hình và sử dụng model đầu tiên trong `config.yaml` làm mặc định.
+
+### Custom agents
+
+Custom agent là các biến thể có tên riêng của Lead Agent. Mỗi agent có thể có:
+
+- một **tên (name)** ASCII duy nhất được API, route và hệ thống lưu trữ sử dụng
+- một **model** cụ thể để dùng làm mặc định
+- một tập **skill** giới hạn (hoặc toàn bộ skill được bật toàn cục nếu không chỉ định)
+- một tập **nhóm công cụ (tool groups)** giới hạn
+- một **system prompt** tùy chỉnh hoặc các chỉ dẫn riêng cho agent
+
+Custom agent được tạo và quản lý thông qua:
+
+- **App UI**: mở mục Agents trong bảng cài đặt.
+- **Gateway API**: gửi `POST /api/agents` kèm định nghĩa agent.
+
+Cả hai cách đều yêu cầu `agents_api.enabled: true` trong `config.yaml`. API quản lý này bị tắt theo mặc định và chỉ nên được mở trong một phạm vi tin cậy.
+
+Giá trị `name` phải khớp với `^[A-Za-z0-9-]+$` và là duy nhất cho mỗi người dùng. Backend lưu tên này dưới dạng chữ thường. Dùng `/api/agents/check?name={name}` để kiểm tra tính hợp lệ và xem tên có khả dụng hay không trước khi tạo agent.
+
+Với mặc định `agent_storage.backend: file`, cấu hình agent được lưu theo từng người dùng tại `{base_dir}/users/{user_id}/agents/{name}/config.yaml`, trong đó `{base_dir}` là `DEER_FLOW_HOME` (mặc định: `backend/.deer-flow`). Cấu trúc `{base_dir}/agents/{name}/` cũ hơn vẫn đóng vai trò dự phòng chỉ đọc (read-only fallback) cho các bản cài đặt chưa chạy `backend/scripts/migrate_user_isolation.py`. Với `agent_storage.backend: db`, các định nghĩa được lưu vào cơ sở dữ liệu SQL dùng chung; tùy chọn này yêu cầu `database.backend: sqlite` hoặc `database.backend: postgres`. Dùng `backend/scripts/migrate_agents_to_db.py` để di chuyển các định nghĩa lưu bằng tệp hiện có.
+
+Đối với backend lưu bằng tệp, bạn có thể chỉnh sửa trực tiếp các tệp này; thay đổi sẽ được áp dụng ở lần gọi agent tiếp theo mà không cần khởi động lại.
+
+### Giới hạn năng lực của agent
+
+Để giới hạn một custom agent chỉ dùng các skill cụ thể:
+
+```yaml
+# {base_dir}/users/{user_id}/agents/my-researcher/config.yaml
+name: my-researcher
+skills:
+  - deep-research
+  - academic-paper-review
+# Bỏ hoàn toàn khóa skills để kế thừa tất cả các skill được bật toàn cục
+# Đặt skills: [] để tắt mọi skill cho agent này
+```
+
+Để giới hạn theo các nhóm công cụ cụ thể:
+
+```yaml
+tool_groups:
+  - research # chỉ các công cụ trong nhóm 'research' mới khả dụng
+```
+
+## Threads
+
+Một **thread** là một phiên hội thoại bền vững. Mỗi thread bao gồm:
+
+- một thread ID duy nhất
+- lịch sử tin nhắn
+- các artifact tích lũy (tệp đầu ra)
+- một tiêu đề (tự động tạo sau lượt trao đổi đầu tiên)
+- tham chiếu tới agent được sử dụng
+
+Các thread được liệt kê trên thanh bên. Nhấp vào một thread sẽ tiếp tục cuộc hội thoại từ đúng nơi nó đã dừng lại.
+
+### Vòng đời của Thread
+
+<Steps>
+
+#### Tạo (Create)
+
+Một thread mới được tạo khi bạn bắt đầu một cuộc hội thoại. Thread ID được sinh ra và cấu hình ban đầu (model, agent, skill) được ghi lại.
+
+#### Chạy (Run)
+
+Mỗi tin nhắn của người dùng kích hoạt một lượt chạy của agent. Lượt chạy này stream token và các lời gọi công cụ về trình duyệt theo thời gian thực. Trạng thái thread (tin nhắn, artifact) được cập nhật sau mỗi lượt.
+
+#### Checkpoint
+
+Backend lưu trữ bền vững đã cấu hình sẽ lưu trạng thái thread sau mỗi lượt. Điều này đồng nghĩa cuộc hội thoại vẫn tồn tại qua các lần khởi động lại tiến trình khi sử dụng backend bền vững.
+
+#### Tiếp tục (Resume)
+
+Việc mở một thread từ thanh bên sẽ tải lại toàn bộ lịch sử của nó từ trạng thái đã lưu. Agent sẽ tiếp tục từ nơi nó đã dừng lại.
+
+</Steps>
+
+### Cấu hình lưu trữ bền vững cho Thread
+
+Mục `database` điều khiển backend lưu trữ bền vững mặc định cho trạng thái thread và dữ liệu ứng dụng:
+
+```yaml
+# SQLite (phát triển cục bộ và triển khai một người dùng)
+database:
+  backend: sqlite
+  sqlite_dir: .deer-flow/data
+
+# Postgres (production và triển khai nhiều người dùng)
+# database:
+#   backend: postgres
+#   postgres_url: $DATABASE_URL
+#
+# run_events:
+#   backend: db
+```
+
+<Callout type="info">
+  Mục <code>checkpointer</code> kiểu cũ vẫn được chấp nhận để tương thích trạng
+  thái LangGraph và được ưu tiên nếu được cấu hình. Hãy ưu tiên{" "}
+  <code>database</code> cho các triển khai mới.
+</Callout>
+
+Cách trạng thái thread được biểu diễn trong backend đó — checkpoint toàn bộ giá trị hay `DeltaChannel` của LangGraph — là một công tắc riêng biệt, `database.checkpoint_channel_mode`. Xem [Checkpoints và Delta Channels](/docs/harness/checkpoints).
+
+### Lưu trữ dữ liệu Thread
+
+Các tệp làm việc được tạo ra trong một thread (tệp tải lên, tệp trung gian, artifact đầu ra) được lưu tại:
+
+```
+backend/.deer-flow/threads/{thread_id}/user-data/
+```
+
+Thư mục này được mount vào sandbox dưới đường dẫn `/mnt/user-data/` để agent đọc và ghi.
+
+Trong các bản triển khai Docker, đường dẫn này được bind-mount từ máy host để dữ liệu thread tồn tại qua các lần khởi động lại container. Đặt `DEER_FLOW_ROOT` thành đường dẫn tuyệt đối tới thư mục gốc repository deer-flow của bạn để đảm bảo đường dẫn host chính xác được sử dụng.
+
+<Cards num={2}>
+  <Cards.Card
+    title="Sử dụng Workspace"
+    href="/docs/application/workspace-usage"
+  />
+  <Cards.Card
+    title="Vận hành & Xử lý sự cố"
+    href="/docs/application/operations-and-troubleshooting"
+  />
+</Cards>

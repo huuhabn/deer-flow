@@ -1,0 +1,104 @@
+---
+title: Nhà phát triển và Tích hợp
+description: Những điều cần biết khi sử dụng trực tiếp create_deerflow_agent hoặc SubagentRuntime, các contract có cấu trúc, nơi extension có thể quan sát và can thiệp, ranh giới bảo mật, và quy tắc của registry thực thi nền.
+---
+
+import { Callout } from "nextra/components";
+
+# Nhà phát triển và Tích hợp
+
+Chương này dành cho các nhà phát triển nhúng DeerFlow harness vào chương trình của riêng họ, viết extension hoặc tiêu thụ các contract ở frontend.
+
+## Tích hợp trực tiếp create_deerflow_agent
+
+`create_deerflow_agent` dựng một graph mà không cần Gateway. Các điểm liên quan đến subagent:
+
+- Bật tính năng `subagent` thông qua `RuntimeFeatures` sẽ cài đặt `SubagentLimitMiddleware` (giới hạn đồng thời và tổng mỗi lượt chạy) và đăng ký công cụ `task`. Bạn có thể truyền vào một `SubagentRuntime`; nó yêu cầu tính năng `subagent` và không thể kết hợp với việc tiếp quản toàn bộ middleware (full middleware takeover).
+- `DurableContextMiddleware` hiện **luôn** nằm trên chuỗi của factory. Nó ghi sổ cái ủy thác — thứ mà tổng số mỗi lượt chạy và hướng dẫn "đã được ủy thác" phụ thuộc vào — đồng thời chèn lại `summary_text` sau khi tóm tắt. Các factory graph cũ thiếu middleware này nên các tính năng đó âm thầm không hoạt động.
+- `RuntimeFeatures(token_budget=True)` tạo một `TokenBudgetConfig` ở trạng thái bật.
+- Khi `SubagentRuntime` được truyền vào sở hữu một dịch vụ lô bền vững (durable batch service), `batch_task`, `batch_status` và `cancel_batch` sẽ gắn với dịch vụ đó; khi runtime được truyền vào không có dịch vụ này, các công cụ lô sẽ không được đăng ký. Chỉ khi không có `SubagentRuntime` nào được truyền vào thì chúng mới quay về dùng submitter toàn tiến trình. Một batch worker thuộc sở hữu chưa được khởi động sẽ báo lỗi ngay tại thời điểm dựng (build time).
+
+### Lượt chạy không có run_id
+
+Dưới LangGraph Server, `langgraph dev` hoặc các lệnh gọi factory trực tiếp, ngữ cảnh runtime có thể không có `run_id`. Runtime xử lý như sau:
+
+- Ngân sách token và phát hiện vòng lặp không còn mất tín hiệu khi `run_id` rỗng: các lần gọi không có chuỗi `run_id` khác rỗng được đánh khóa theo `Runtime.control`, và lý do dừng vẫn được lưu dưới `run_id` của ngữ cảnh như đã truyền (kể cả `None`) để executor có thể đọc được.
+- Tổng số ủy thác mỗi lượt chạy sẽ đếm toàn bộ sổ cái của thread khi không có `run_id` và ghi một cảnh báo (warning) vào log.
+- Thông báo vòng đời tác vụ (task-lifecycle notifications) cho extension bị bỏ qua hoàn toàn khi `run_id` rỗng, kèm theo một log debug.
+
+Điểm vào (entrypoint) của LangGraph Server phải là một hàm cụ thể ở cấp module; harness cung cấp `make_lead_agent`.
+
+### SubagentRuntime
+
+`SubagentRuntime` đóng gói năng lực toàn tiến trình cùng với một dịch vụ lô bền vững tùy chọn:
+
+- `SubagentRuntime.from_app_config(app_config, batch_repository=...)` khởi tạo nó từ cấu hình; cũng có thể truyền trực tiếp một `SubagentRuntimeConfig`.
+- `max_total_per_run` được kiểm tra dải giá trị khi khởi tạo (1 đến 50).
+- `start()` khởi động batch worker thuộc sở hữu; `stop()` rút cạn (drain) các công việc đang chạy không giới hạn dưới khóa vòng đời và lan truyền việc hủy của bên gọi. Nó chạy thao tác dừng dịch vụ lô trong một tác vụ được bảo vệ (shielded) và sở hữu riêng biệt, nên thao tác này vẫn hoàn tất ngay cả khi bên gọi hủy lặp đi lặp lại.
+- Hỗ trợ `async with`.
+
+Các export công khai: `deerflow.agents` cung cấp `create_deerflow_agent`, `RuntimeFeatures`, `make_lead_agent`, `ThreadState` và nhiều thành phần khác; `deerflow.subagents` cung cấp `SubagentConfig`, `SubagentExecutor`, `SubagentResult`, `SubagentRuntime`, `get_available_subagent_names`, `get_subagent_config` và `list_subagents`. Cả hai đều là lazy export.
+
+## Các contract có cấu trúc
+
+### Contract trạng thái
+
+`contracts/subagent_status_contract.json` là fixture dùng chung giữa backend và frontend (phiên bản 2):
+
+- `subagent_status` hợp lệ: `completed`, `failed`, `cancelled`, `timed_out`, `polling_timed_out`.
+- `subagent_stop_reason` hợp lệ: `token_capped`, `turn_capped`, `loop_capped`, `model_length_capped`.
+- Văn bản kết quả công cụ chỉ là nội dung hiển thị, không thuộc contract.
+
+Backend ghi metadata bằng `make_subagent_additional_kwargs` và đọc bằng `read_subagent_result_metadata`. Hàm ghi ném `ValueError` với trạng thái không hợp lệ; hàm đọc trả về `None` với trạng thái không xác định và ánh xạ giá trị cũ `max_turns_reached` sang `turn_capped`. Ở frontend, `parseSubtaskResult` đọc các trường có cấu trúc trước và chỉ quay về phân tích tiền tố văn bản khi hoàn toàn không có metadata có cấu trúc. Các trường bổ sung (tên model, mức dùng token, biên nhận, nghiệm thu) không yêu cầu tăng phiên bản contract.
+
+### Contract sự kiện
+
+`contracts/run_event_stream_contract.json` định nghĩa schema cho `subagent.start` / `subagent.step` / `subagent.end` và danh mục `subagent`, đồng thời lưu ý rằng các durable batch worker không phát ra sự kiện nhật ký lượt chạy cha.
+
+### Hai id của một thực thi nền
+
+Mỗi lần ủy thác có hai id được tách biệt có chủ đích:
+
+- **`tool_call_id`**: id lệnh gọi công cụ do provider tạo, dùng cho `ToolMessage`, sự kiện SSE, lưu trữ bền vững và đối chiếu ở frontend. Nó có thể lặp lại giữa các lượt chạy.
+- **Execution id**: một UUID do server tạo, là khóa duy nhất cho registry nền, polling, hủy, timeout và dọn dẹp.
+
+`ExtensionData.scope_id` mà extension nhìn thấy là `tool_call_id` (chỉ dùng execution id khi thiếu `tool_call_id`).
+
+## Extension
+
+### Đóng góp middleware
+
+Extension có thể đóng góp middleware vào cả chuỗi của Lead Agent và subagent tại các vị trí ngữ nghĩa: `MODEL_LOGICAL`, `MODEL_PHYSICAL`, `TOOL_VISIBLE`, `TOOL_RAW` và `STANDARD`. Chuỗi subagent dùng `AgentScope.SUBAGENT` với cùng bảng neo (anchor table) như Lead Agent, có một điểm khác biệt: `MODEL_PHYSICAL` ưu tiên nằm bên trong middleware gộp system-message (system-message coalescing middleware). Thứ tự giữa các thành phần đóng góp `STANDARD` không được đảm bảo.
+
+### Vòng đời tác vụ
+
+Các extension triển khai `TaskLifecycleContributor` nhận `on_task_start(app_store, task_store, info)` và `on_task_stop(app_store, task_store, info, outcome)`. `TaskInfo` mang `task_id`, `run_id`, `thread_id`, `kind` (`lead` hoặc `subagent`), `parent_task_id`, `agent_name` và `resumed`. Với subagent, `parent_task_id` là run id cha. Các thông báo bị giới hạn bởi một timeout, và ngoại lệ từ extension không bao giờ ảnh hưởng đến subagent.
+
+### Quan sát lắp ráp (Assembly observation)
+
+Khi có một assembly observer được đăng ký, executor phát ra một bộ mô tả lắp ráp sau khi dựng graph (`prompt_template_id` là `deerflow-subagent-v1`). Trường `effective_policies.subagents` của nó được lọc theo `allowed_subagents` của bên gọi, nên toàn bộ danh mục không bao giờ bị rò rỉ sang observer. Khi không có observer, toàn bộ bước này được bỏ qua.
+
+## Ranh giới bảo mật
+
+Nhiều loại văn bản không đáng tin cậy đi vào prompt của model xung quanh subagent, và runtime escape hoặc cô lập từng loại một:
+
+- `description` của một custom subagent được rút gọn còn dòng đầu tiên và HTML-escape trước khi render vào khối `subagent_system`, nên nó không thể đóng khối đó hoặc giả mạo thẻ framework.
+- Tên skill, mô tả, danh sách công cụ và vị trí được HTML-escape trong chỉ mục skill; khi kích hoạt bằng slash, các thuộc tính được escape và phần thân được nhúng dưới dạng XML-escape.
+- Middleware làm sạch đầu vào (input sanitization) duy trì danh sách từ chối các tên thẻ dùng chung cho cả chuỗi subagent và Lead Agent, bao gồm các thẻ framework như `system-reminder`, `subagent_system`, `skill_system`, `durable_context_data`, `report_contract`, `acceptance_criteria`, `tool_restrictions` và `current_date`, cùng các từ chung như `system`, `instruction`, `override` và `ignore`.
+- Middleware làm sạch nội dung từ xa (remote-content sanitization) vô hiệu hóa các thẻ tương tự trong kết quả từ `web_fetch`, `web_search`, `image_search`, `web_capture` và mọi công cụ MCP; đầu ra công cụ cục bộ (bash, đọc tệp) được giữ nguyên.
+- Văn bản tiêu chí nghiệm thu chỉ đi vào task message; system prompt mang một ghi chú không chứa giá trị.
+- Biên nhận công cụ được ghi dưới một khóa thuộc quyền sở hữu của runtime và luôn bị ghi đè, nên công cụ không thể giả mạo bằng chứng; `is_subagent` và `agent_id` của sự kiện phát hiện vòng lặp được quyết định bởi bộ ghi do server cài đặt, và các khóa cùng tên do client gửi lên bị tước bỏ ở cả ranh giới Gateway và embedded-worker.
+
+## Registry thực thi nền
+
+`SubagentExecutor` duy trì một registry toàn tiến trình `_background_tasks` đánh khóa theo execution id, kèm theo một bảng `Future` song hành. Các quy tắc của nó:
+
+- Việc sao chép ngữ cảnh diễn ra **trước** khi đăng ký, nên lỗi sao chép không thể làm kẹt một mục `PENDING`; một lần gửi thất bại sẽ xóa (pop) mục đó.
+- `cleanup_background_task` chỉ xóa các mục đã kết thúc (terminal); `force_cleanup_background_task` xóa vô điều kiện và là phương án cuối cùng.
+- `Future.cancel()` phải được gọi bên ngoài khóa registry, vì callback hoàn tất sẽ chiếm lại khóa đó.
+- Sau khi hủy hoặc hết safety timeout, runtime lên lịch một tác vụ dọn dẹp trì hoãn thực hiện polling cho đến trạng thái kết thúc rồi mới dọn dẹp; tác vụ này được giữ tham chiếu mạnh (strong reference) để bộ thu gom rác không thể nuốt mất nó. Việc coroutine polling thoát bất ngờ, bao gồm cả lỗi phát `task_started`, cũng yêu cầu hủy và lên lịch dọn dẹp.
+- Việc giải phóng slot năng lực chạy trong tác vụ riêng và được bảo vệ khỏi việc hủy lặp lại, nên bộ đếm `_running` không thể bị rò rỉ vĩnh viễn.
+
+## Vị trí các bài kiểm thử (tests)
+
+Các bài kiểm thử backend cho subagent nằm dưới `backend/tests/`, trong các tệp bắt đầu bằng `test_subagent_`, `test_task_tool_`, `test_worker_subagent_`, `test_acceptance_` và tương tự; các bài kiểm thử thẻ và phân tích trạng thái ở frontend nằm dưới `frontend/tests/unit/core/tasks/`. Khi thay đổi một contract, hãy cập nhật cùng lúc tệp JSON dưới `contracts/` và các bài kiểm thử ở cả hai phía.

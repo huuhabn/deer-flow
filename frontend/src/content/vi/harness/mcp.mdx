@@ -1,0 +1,203 @@
+---
+title: Tích hợp MCP
+description: Model Context Protocol (MCP) là một chuẩn mở để kết nối các mô hình ngôn ngữ với công cụ và nguồn dữ liệu bên ngoài. Tích hợp MCP của DeerFlow cho phép bạn mở rộng agent với bất kỳ máy chủ công cụ nào triển khai giao thức MCP — mà không cần chỉnh sửa chính harness.
+---
+
+import { Callout, Steps } from "nextra/components";
+
+# Tích hợp MCP
+
+<Callout type="info" emoji="🔌">
+  Model Context Protocol (MCP) cho phép DeerFlow kết nối với bất kỳ máy chủ
+  công cụ bên ngoài nào. Sau khi kết nối, các công cụ MCP sẵn sàng cho Lead Agent
+  sử dụng giống hệt như các công cụ tích hợp sẵn.
+</Callout>
+
+**Model Context Protocol (MCP)** là một chuẩn mở để kết nối các mô hình ngôn ngữ với công cụ và nguồn dữ liệu bên ngoài. Tích hợp MCP của DeerFlow cho phép bạn mở rộng agent với bất kỳ máy chủ công cụ nào triển khai giao thức MCP — mà không cần chỉnh sửa chính harness.
+
+## Cấu hình
+
+Các máy chủ MCP được cấu hình trong `extensions_config.json`, một tệp tách biệt với `config.yaml`. Việc tách biệt này cho phép quản lý cấu hình MCP và kỹ năng độc lập, đồng thời cập nhật tại runtime thông qua Gateway API.
+
+Vị trí mặc định là thư mục gốc của dự án (cùng thư mục với `config.yaml`). Đường dẫn được xác định bởi `ExtensionsConfig.resolve_config_path()`.
+
+```json
+{
+  "mcpServers": {
+    "my-server": {
+      "command": "npx",
+      "args": ["-y", "@my-org/my-mcp-server"],
+      "enabled": true
+    },
+    "sqlite": {
+      "command": "uvx",
+      "args": ["mcp-server-sqlite", "--db-path", "/path/to/db.sqlite"],
+      "enabled": false
+    }
+  }
+}
+```
+
+<Callout type="warning">
+  Không thêm máy chủ MCP filesystem cho các tệp workspace của DeerFlow. DeerFlow
+  đã cung cấp sẵn các công cụ tệp tích hợp cho quyền truy cập workspace theo
+  từng thread, và việc chồng chéo các công cụ tệp với ngữ nghĩa đường dẫn khác
+  nhau có thể làm việc chọn công cụ của LLM và hành vi truy cập tệp mất ổn định.
+  DeerFlow hiện chưa hỗ trợ chế độ MCP Roots cho các máy chủ filesystem: nó
+  không công bố MCP roots theo từng thread hay ánh xạ các đường dẫn sandbox như{" "}
+  <code>/mnt/user-data/...</code> sang đường dẫn mà{" "}
+  <code>@modelcontextprotocol/server-filesystem</code> chấp nhận.
+</Callout>
+
+Mỗi mục máy chủ hỗ trợ:
+
+- `command`: tệp thực thi cần chạy (ví dụ: `npx`, `uvx`, `python`)
+- `args`: mảng các tham số dòng lệnh
+- `enabled`: máy chủ có đang hoạt động hay không (có thể bật/tắt mà không cần xóa mục)
+- `env`: các biến môi trường tùy chọn được truyền vào tiến trình máy chủ
+
+## Cách công cụ được tải
+
+<Steps>
+
+### Khởi tạo khi khởi động
+
+Khi máy chủ DeerFlow khởi động, `initialize_mcp_tools()` được gọi. Hàm này kết nối tới tất cả các máy chủ MCP đang bật, lấy schema công cụ của chúng và lưu vào bộ nhớ đệm (cache).
+
+### Cơ chế dự phòng khởi tạo lười (Lazy initialization)
+
+Nếu máy chủ khởi động trước khi công cụ MCP được khởi tạo (ví dụ: trong LangGraph Studio), `get_cached_mcp_tools()` thực hiện khởi tạo lười ở lần gọi công cụ đầu tiên.
+
+### Vô hiệu hóa bộ nhớ đệm (Cache invalidation)
+
+Bộ nhớ đệm công cụ MCP theo dõi đường dẫn đã phân giải và chữ ký nội dung `(mtime, size, sha256)` của `extensions_config.json`. Chữ ký thay đổi chỉ là tín hiệu để kiểm tra lại cấu hình MCP hiệu lực: cache so sánh cấu hình đã phân tích của các máy chủ đang bật cùng danh sách `mcpInterceptors` toàn cục, và chỉ thu hồi các công cụ đã cache cùng các phiên trong pool khi phần cấu hình đó thực sự thay đổi.
+
+Do đó, các chỉnh sửa chỉ liên quan đến kỹ năng hoặc middleware vẫn giữ nguyên công cụ và phiên MCP hiện tại, tương tự khi chuyển sang một tệp cấu hình khác có cấu hình MCP giống hệt. Việc bật, tắt hoặc cấu hình lại một máy chủ sẽ tải lại công cụ ở yêu cầu tiếp theo. Khi không có máy chủ MCP nào được bật, quá trình lắp ráp công cụ sẽ thu hồi mọi cache và phiên đã khởi tạo trước đó mà không bắt đầu khám phá công cụ mới.
+
+Thao tác **Reset MCP tools cache** tường minh của Gateway (`POST /api/mcp/cache/reset`) tách biệt với cơ chế kiểm tra tự động này và luôn xóa sạch cache cùng các phiên trong pool.
+
+Điều này có nghĩa là các thay đổi máy chủ MCP có hiệu lực mà không cần khởi động lại máy chủ DeerFlow.
+
+### Tính sẵn sàng của công cụ
+
+Sau khi được tải, các công cụ MCP xuất hiện trong danh sách công cụ của Lead Agent cùng với các công cụ tích hợp sẵn và công cụ cộng đồng. Agent lựa chọn và gọi chúng bằng cùng một cơ chế như mọi công cụ khác.
+
+</Steps>
+
+## Tích hợp tìm kiếm công cụ (Tool search)
+
+Khi nhiều máy chủ MCP cung cấp một số lượng lớn công cụ, việc tải toàn bộ vào ngữ cảnh của agent cùng lúc có thể làm tăng lượng token tiêu thụ và giảm độ chính xác khi chọn công cụ.
+
+Bật **tool search** để tải các công cụ MCP theo nhu cầu thay vì tải trước:
+
+```yaml
+# config.yaml
+tool_search:
+  enabled: true
+```
+
+Khi bật tool search, các công cụ MCP được liệt kê theo tên trong system prompt nhưng không đưa toàn bộ schema công cụ vào. Agent khám phá chúng bằng công cụ tích hợp `tool_search` và chỉ tải những công cụ cần thiết cho tác vụ hiện tại.
+
+## Hỗ trợ OAuth
+
+Một số máy chủ MCP yêu cầu xác thực OAuth. Mô-đun `mcp/oauth.py` của DeerFlow xử lý luồng OAuth cho các máy chủ khai báo yêu cầu OAuth trong header capability của chúng.
+
+Khi một máy chủ MCP được bảo vệ bằng OAuth được kết nối, DeerFlow sẽ:
+
+1. Phát hiện yêu cầu OAuth từ các header capability của máy chủ
+2. Tạo các header ủy quyền phù hợp bằng `get_initial_oauth_headers()`
+3. Bọc các lệnh gọi công cụ bằng một OAuth interceptor thông qua `build_oauth_tool_interceptor()`
+
+Luồng OAuth diễn ra minh bạch đối với Lead Agent — nó chỉ cần gọi công cụ, và DeerFlow xử lý phần xác thực.
+
+## Thông tin xác thực theo từng người dùng
+
+Một mục máy chủ MCP HTTP/SSE duy nhất có thể phục vụ nhiều người dùng DeerFlow, mỗi người xác thực với dịch vụ từ xa bằng thông tin xác thực riêng của họ. Khai báo khối `user_auth` ánh xạ ID người dùng DeerFlow tới giá trị header xác thực:
+
+```json
+{
+  "mcpServers": {
+    "shared-service": {
+      "type": "http",
+      "url": "https://api.example.com/mcp",
+      "headers": { "Authorization": "$SERVICE_DISCOVERY_TOKEN" },
+      "user_auth": {
+        "header": "Authorization",
+        "users": {
+          "alice-user-id": "$SERVICE_TOKEN_ALICE",
+          "bob-user-id": "$SERVICE_TOKEN_BOB"
+        }
+      }
+    }
+  }
+}
+```
+
+Trên mỗi lần gọi công cụ, auth interceptor theo phạm vi người dùng tích hợp sẵn sẽ phân giải người dùng DeerFlow đã xác thực và chèn thông tin xác thực của người dùng đó vào header đã cấu hình. `headers` tĩnh của mục chỉ được dùng cho việc khám phá công cụ lúc khởi động.
+
+- Các giá trị hỗ trợ cơ chế phân giải `$ENV_VAR` giống như phần còn lại của tệp, nhờ đó bí mật thô có thể giữ nguyên trong môi trường tiến trình.
+- **Mặc định fail-closed**: người dùng không có thông tin xác thực được ánh xạ — hoặc `$ENV_VAR` đã ánh xạ nhưng chưa được thiết lập — sẽ nhận được lỗi rõ ràng thay vì dùng thông tin xác thực của người dùng khác. Đặt `"on_missing": "passthrough"` nếu muốn chuyển tiếp các lệnh gọi đó kèm header tĩnh của máy chủ. Thông tin xác thực đã ánh xạ nhưng không thể truyền dưới dạng HTTP header (ví dụ có ký tự xuống dòng ở cuối) luôn bị từ chối với thông báo lỗi không bao giờ lặp lại giá trị đó.
+- Kết hợp với phạm vi phiên MCP theo từng `(user, thread)`, người dùng không thể chạm tới phiên đã xác thực hoặc thông tin xác thực của nhau.
+- Gateway API che giấu giá trị `user_auth.users` trong các phản hồi GET và bảo toàn thông tin xác thực đã lưu khi các giá trị đã che được gửi vòng lại qua PUT.
+
+**Tìm đúng khóa `users`.** ID người dùng được phân giải phụ thuộc vào cách triển khai xác thực: với xác thực LangGraph Server, đó là dạng safe-slug của danh tính đã xác thực (ví dụ `alice-example-com-ab12cd34`), trong khi Gateway nhúng phân giải ID thô của người dùng DeerFlow (một UUID). Cách đơn giản nhất để lấy chính xác khóa là để người dùng thử gọi một lần trước khi được ánh xạ: thông báo lỗi fail-closed sẽ chứa nguyên văn ID đã phân giải của họ, sẵn sàng để sao chép vào `user_auth.users`.
+
+## Thông tin xác thực theo từng yêu cầu
+
+`user_auth` gắn thông tin xác thực với một người dùng DeerFlow *đã cấu hình*. Khi bên gọi chọn thông tin xác thực tại thời điểm yêu cầu — một gateway đa tenant, một API key theo từng lượt chạy, một máy chủ MCP dùng chung đứng trước nhiều môi trường — hãy khai báo khối `headers_from_context`. Mỗi mục ánh xạ một tên HTTP header tới một khóa trong carrier `config.context.secrets` của yêu cầu chạy:
+
+```json
+{
+  "mcpServers": {
+    "shared-api": {
+      "type": "http",
+      "url": "https://api.example.com/mcp",
+      "headers": { "Authorization": "$SERVICE_DISCOVERY_TOKEN" },
+      "headers_from_context": {
+        "headers": {
+          "X-Tenant-Id": "tenant_id",
+          "Authorization": "tenant_token"
+        },
+        "on_missing": "deny"
+      }
+    }
+  }
+}
+```
+
+Bên gọi cung cấp các giá trị kèm theo mỗi yêu cầu chạy, nằm ngoài luồng hội thoại:
+
+```json
+{
+  "config": {
+    "context": {
+      "secrets": {
+        "tenant_id": "acme",
+        "tenant_token": "Bearer <request-scoped credential>"
+      }
+    }
+  }
+}
+```
+
+- Tệp cấu hình chỉ lưu **tên khóa**, không bao giờ lưu thông tin xác thực, vì vậy khối này được config API trả về không che giấu. Các giá trị đi kèm với từng lượt chạy và bị tước bỏ khỏi cấu hình lượt chạy được lưu trữ, phản hồi API và trace.
+- `headers` tĩnh của mục chỉ được dùng cho khám phá công cụ lúc khởi động; header được ánh xạ sẽ thay thế header tĩnh cho lệnh gọi công cụ. Tên header được khớp không phân biệt hoa thường, nên `Authorization` được ánh xạ sẽ thay thế `authorization` tĩnh thay vì đi kèm song song.
+- **Mặc định fail-closed**: nếu lượt chạy không mang giá trị cho một khóa đã ánh xạ, lệnh gọi thất bại với lỗi nêu tên khóa bị thiếu thay vì quay về thông tin xác thực khám phá — vốn sẽ gửi yêu cầu của một tenant dưới quyền hạn của tenant khác. Đặt `"on_missing": "passthrough"` để tắt hành vi này.
+- Giá trị không thể truyền như một HTTP header — ký tự xuống dòng lạc khi đọc token từ tệp, khoảng trắng đầu/cuối, ký tự ngoài bảng mã ASCII — luôn bị từ chối bất kể `on_missing`. Lỗi nêu tên khóa vi phạm nhưng không bao giờ lặp lại giá trị; nếu không có kiểm tra này, ký tự xuống dòng hoặc khoảng trắng thừa sẽ đi tới HTTP client, và lỗi từ chối của client sẽ phản hồi toàn bộ thông tin xác thực vào lỗi công cụ hiển thị cho mô hình.
+- Đối với máy chủ khai báo nhiều nguồn, thứ tự ưu tiên là `headers` tĩnh < `oauth` < `user_auth` < `headers_from_context`: giá trị được chọn cho riêng yêu cầu này là cụ thể nhất nên sẽ thắng.
+- Trên máy chủ cũng khai báo `task_toolsets`, lệnh submit bền vững được chờ bên trong lượt chạy và mang theo các header này, nhưng các lượt poll trạng thái và hủy về sau chạy sau khi lượt chạy kết thúc và quay về dùng thông tin xác thực riêng của máy chủ — vì vậy bảo đảm fail-closed áp dụng cho lệnh submit, không áp dụng cho các lượt poll đó.
+
+## Quản lý các máy chủ MCP
+
+Các máy chủ MCP có thể được quản lý theo nhiều cách:
+
+- **Qua giao diện DeerFlow App**: bảng tiện ích mở rộng hiển thị các máy chủ MCP đã kết nối và cho phép bạn bật/tắt chúng.
+- **Qua Gateway API**: `PATCH /api/mcp/config` với nội dung `{"server_name": "<name>", "enabled": true}` (hoặc `false`; chỉ dành cho quản trị viên).
+- **Bằng cách chỉnh sửa trực tiếp `extensions_config.json`**: hữu ích cho việc cấu hình bằng script hoặc lập trình.
+
+Các thay đổi được nhận diện tự động nhờ cơ chế vô hiệu hóa cache dựa trên mtime của tệp.
+
+<Cards num={2}>
+  <Cards.Card title="Công cụ (Tools)" href="/docs/harness/tools" />
+  <Cards.Card title="Cấu hình (Configuration)" href="/docs/harness/configuration" />
+</Cards>
