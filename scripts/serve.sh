@@ -72,6 +72,7 @@ fi
 DEV_MODE=true
 DAEMON_MODE=false
 SKIP_INSTALL=false
+FORCE_INSTALL="${DEER_FLOW_FORCE_INSTALL:-false}"
 SKIP_FRONTEND_BUILD=false
 ACTION="start"   # start | stop | restart
 
@@ -81,12 +82,13 @@ for arg in "$@"; do
         --prod)    DEV_MODE=false ;;
         --daemon)  DAEMON_MODE=true ;;
         --skip-install) SKIP_INSTALL=true ;;
+        --force-install) FORCE_INSTALL=true ;;
         --skip-frontend-build) SKIP_FRONTEND_BUILD=true ;;
         --stop)    ACTION="stop" ;;
         --restart) ACTION="restart" ;;
         *)
             echo "Unknown argument: $arg"
-            echo "Usage: $0 [--dev|--prod] [--daemon] [--skip-install] [--skip-frontend-build] [--stop|--restart]"
+            echo "Usage: $0 [--dev|--prod] [--daemon] [--skip-install] [--force-install] [--skip-frontend-build] [--stop|--restart]"
             exit 1
             ;;
     esac
@@ -279,7 +281,13 @@ stop_all() {
     # copy rendered by nginx-local-conf.sh keeps the same one, and the tracked
     # config also works for --stop, which skips rendering.
     nginx -c "$REPO_ROOT/docker/nginx/nginx.local.conf" -p "$REPO_ROOT" -s quit 2>/dev/null || true
-    sleep 1
+    # Wait up to 10s for Next.js (port 3000) to flush its dev cache cleanly
+    # before falling back to SIGKILL (`_kill_repo_port`).
+    local wait_steps=0
+    while [ "$wait_steps" -lt 40 ] && _is_port_listening 3000; do
+        sleep 0.25
+        wait_steps=$((wait_steps + 1))
+    done
     _kill_repo_nginx
     # Force-kill any survivors still holding the service ports. 2026 is included
     # so a lingering nginx (or any deer-flow process) that _kill_repo_nginx did
@@ -435,17 +443,49 @@ if [ -n "$DETECT_PYTHON" ]; then
     UV_EXTRAS_FLAGS=$("$DETECT_PYTHON" "$REPO_ROOT/scripts/detect_uv_extras.py" || { echo "[serve.sh] detect_uv_extras.py failed (exit $?) — proceeding without extras" >&2; echo ""; })
 fi
 
+_deps_sync_stamp() {
+    local py="${DETECT_PYTHON:-python3}"
+    "$py" - "$REPO_ROOT" "$UV_EXTRAS_FLAGS" <<'PY' 2>/dev/null || true
+import hashlib, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+h = hashlib.sha256()
+h.update(sys.argv[2].encode())
+for rel in ("backend/uv.lock", "frontend/pnpm-lock.yaml"):
+    p = root / rel
+    if p.is_file():
+        h.update(p.read_bytes())
+print(h.hexdigest())
+PY
+}
+
 if ! $SKIP_INSTALL; then
-    echo "Syncing dependencies..."
-    if [ -n "$UV_EXTRAS_FLAGS" ]; then
-        echo "  • uv extras: $UV_EXTRAS_FLAGS"
+    DEPS_STAMP_FILE="$REPO_ROOT/logs/.deps-sync.stamp"
+    CURRENT_DEPS_STAMP="$(_deps_sync_stamp)"
+    SAVED_DEPS_STAMP=""
+    if [ -f "$DEPS_STAMP_FILE" ]; then
+        read -r SAVED_DEPS_STAMP < "$DEPS_STAMP_FILE" || true
     fi
-    # `--all-packages` propagates extras into workspace members (deerflow-harness
-    # in particular). Required for postgres extras — see PR #2584.
-    # Intentionally unquoted to splat multiple `--extra X` pairs.
-    (cd backend && uv sync --locked --quiet --all-packages $UV_EXTRAS_FLAGS) || { echo "✗ Backend dependency install failed"; exit 1; }
-    (cd frontend && "$DEERFLOW_PNPM_PYTHON" "$DEERFLOW_PNPM_RUNNER" install --silent) || { echo "✗ Frontend dependency install failed"; exit 1; }
-    echo "✓ Dependencies synced"
+
+    if [ "$FORCE_INSTALL" != "true" ] && [ "$FORCE_INSTALL" != "1" ] \
+        && [ -n "$CURRENT_DEPS_STAMP" ] && [ "$CURRENT_DEPS_STAMP" = "$SAVED_DEPS_STAMP" ] \
+        && [ -d "$REPO_ROOT/backend/.venv" ] && [ -d "$REPO_ROOT/frontend/node_modules" ]; then
+        echo "⏩ Dependencies unchanged (lockfiles match) — skipping sync (pass --force-install or DEER_FLOW_FORCE_INSTALL=1 to override)"
+    else
+        echo "Syncing dependencies..."
+        if [ -n "$UV_EXTRAS_FLAGS" ]; then
+            echo "  • uv extras: $UV_EXTRAS_FLAGS"
+        fi
+        # `--all-packages` propagates extras into workspace members (deerflow-harness
+        # in particular). Required for postgres extras — see PR #2584.
+        # Intentionally unquoted to splat multiple `--extra X` pairs.
+        (cd backend && uv sync --locked --quiet --all-packages $UV_EXTRAS_FLAGS) || { echo "✗ Backend dependency install failed"; exit 1; }
+        (cd frontend && "$DEERFLOW_PNPM_PYTHON" "$DEERFLOW_PNPM_RUNNER" install --silent) || { echo "✗ Frontend dependency install failed"; exit 1; }
+        mkdir -p "$REPO_ROOT/logs"
+        if [ -n "$CURRENT_DEPS_STAMP" ]; then
+            printf '%s\n' "$CURRENT_DEPS_STAMP" > "$DEPS_STAMP_FILE"
+        fi
+        echo "✓ Dependencies synced"
+    fi
 else
     echo "⏩ Skipping dependency install (--skip-install)"
 fi

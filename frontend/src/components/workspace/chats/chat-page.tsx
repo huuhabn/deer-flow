@@ -2,16 +2,14 @@
 
 import { useQueryClient } from "@tanstack/react-query";
 import { Folder } from "lucide-react";
+import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 
 import { type PromptInputMessage } from "@/components/ai-elements/prompt-input";
-import { ArtifactTrigger } from "@/components/workspace/artifacts";
-import { BrowserTrigger } from "@/components/workspace/browser-view";
 import { ContextUsageBadge } from "@/components/workspace/context-usage-badge";
-import { ExportTrigger } from "@/components/workspace/export-trigger";
 import { GoalStatus } from "@/components/workspace/goal-status";
 import {
   InputBox,
@@ -21,7 +19,6 @@ import { KnowledgeScopeSelector } from "@/components/workspace/knowledge-scope-s
 import { MESSAGE_LIST_DEFAULT_PADDING_BOTTOM } from "@/components/workspace/messages";
 import { ThreadContext } from "@/components/workspace/messages/context";
 import { HumanInputCard } from "@/components/workspace/messages/human-input-card";
-import { SearchableMessageList as MessageList } from "@/components/workspace/search-message-window";
 import {
   SidecarProvider,
   SidecarTrigger,
@@ -88,6 +85,25 @@ import { ChatBox } from "./chat-box";
 import { useSpecificChatMode } from "./use-chat-mode";
 import { useMarkOpenThreadRead } from "./use-mark-open-thread-read";
 import { useThreadChat } from "./use-thread-chat";
+
+const ArtifactTrigger = dynamic(() =>
+  import("@/components/workspace/artifacts").then((mod) => mod.ArtifactTrigger),
+);
+const BrowserTrigger = dynamic(() =>
+  import("@/components/workspace/browser-view").then(
+    (mod) => mod.BrowserTrigger,
+  ),
+);
+const ExportTrigger = dynamic(() =>
+  import("@/components/workspace/export-trigger").then(
+    (mod) => mod.ExportTrigger,
+  ),
+);
+const MessageList = dynamic(() =>
+  import("@/components/workspace/search-message-window").then(
+    (mod) => mod.SearchableMessageList,
+  ),
+);
 
 export default function ChatPage() {
   const { t, locale } = useI18n();

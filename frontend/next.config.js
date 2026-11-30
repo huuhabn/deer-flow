@@ -30,6 +30,21 @@ const config = {
   turbopack: {
     root: fileURLToPath(new URL(".", import.meta.url)),
   },
+  experimental: {
+    optimizePackageImports: [
+      "lucide-react",
+      "@radix-ui/react-icons",
+      "date-fns",
+      "shiki",
+      "streamdown",
+      "@streamdown/code",
+      "@streamdown/mermaid",
+      "@langchain/core",
+      "@langchain/langgraph-sdk",
+      "motion",
+      "gsap",
+    ],
+  },
   devIndicators: false,
   allowedDevOrigins: getAllowedDevOrigins(),
   async rewrites() {
@@ -85,4 +100,28 @@ const config = {
   },
 };
 
-export default withNextra(config);
+const nextraConfig = withNextra(config);
+const nextraWebpack = nextraConfig.webpack;
+
+nextraConfig.webpack = (webpackConfig, options) => {
+  const resolved = nextraWebpack
+    ? nextraWebpack(webpackConfig, options)
+    : webpackConfig;
+
+  // Nextra strips `node_modules` from watchOptions.ignored, forcing Webpack's
+  // file watcher to scan the entire 1GB+ dependency tree on dev startup.
+  if (options.dev && resolved.watchOptions?.ignored instanceof RegExp) {
+    const src = resolved.watchOptions.ignored.source;
+    if (!src.includes("node_modules")) {
+      resolved.watchOptions = {
+        ...resolved.watchOptions,
+        ignored:
+          /^((?:[^/]*(?:\/|$))*)(\.(git|next)|node_modules)(\/((?:[^/]*(?:\/|$))*)(?:$|\/))?/,
+      };
+    }
+  }
+
+  return resolved;
+};
+
+export default nextraConfig;

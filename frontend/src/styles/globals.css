@@ -1,4 +1,5 @@
-@import "tailwindcss";
+@import "tailwindcss" source("..");
+@source not "../content";
 @import "tw-animate-css";
 
 /* File-format identity colors; keep semantic tokens for the surrounding UI. */

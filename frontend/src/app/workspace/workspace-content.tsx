@@ -1,9 +1,9 @@
+import dynamic from "next/dynamic";
 import { cookies } from "next/headers";
 import { Toaster } from "sonner";
 
 import { QueryClientProvider } from "@/components/query-client-provider";
 import { SidebarInset, SidebarProvider } from "@/components/ui/sidebar";
-import { CommandPalette } from "@/components/workspace/command-palette";
 import { GatewayOfflineBanner } from "@/components/workspace/gateway-offline-banner";
 import { ModelLoadErrorBanner } from "@/components/workspace/model-load-error-banner";
 import { SettingsDialogHost } from "@/components/workspace/settings";
@@ -11,6 +11,12 @@ import { WorkspaceSettingsDeepLink } from "@/components/workspace/workspace-sett
 import { WorkspaceSidebar } from "@/components/workspace/workspace-sidebar";
 import { ExtensionPageBootstrap } from "@/core/extensions/hooks";
 import { UserPreferencesBoundary } from "@/core/settings/user-preferences-boundary";
+
+const CommandPalette = dynamic(() =>
+  import("@/components/workspace/command-palette").then(
+    (mod) => mod.CommandPalette,
+  ),
+);
 
 function parseSidebarOpenCookie(
   value: string | undefined,

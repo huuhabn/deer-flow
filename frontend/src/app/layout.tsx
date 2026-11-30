@@ -2,6 +2,7 @@ import "@/styles/globals.css";
 
 import { type Metadata } from "next";
 
+import { NavigationProgress } from "@/components/navigation-progress";
 import { ThemeProvider } from "@/components/theme-provider";
 import { ArtifactDraftsProvider } from "@/core/artifacts/draft-context";
 import { DEFAULT_LOCALE } from "@/core/i18n/locale";
@@ -21,6 +22,7 @@ export default function RootLayout({
       suppressHydrationWarning
     >
       <body>
+        <NavigationProgress />
         <ThemeProvider attribute="class" enableSystem disableTransitionOnChange>
           <ArtifactDraftsProvider>{children}</ArtifactDraftsProvider>
         </ThemeProvider>
